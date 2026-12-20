@@ -14,3 +14,7 @@ Install_SignalRgb.exe
 
 # Third-party binary installer (downloaded on build/setup; see THIRD_PARTY_NOTICES.md)
 src/LightRGB/pawnio/PawnIO_setup.exe
+
+# Demo video generator build/cache artifacts
+tools/demo-video/node_modules/
+tools/demo-video/preview/

@@ -2,7 +2,9 @@
 
 Lightweight native Windows RGB controller compatible with the **SignalRGB JavaScript plugin format** (`.NET 10` + `Microsoft.ClearScript.V8`), **PawnIO SMBus**, **AMD ADL I2C**, **NVIDIA NVAPI I2C**, and universal **USB HID LampArray** (`UsagePage 0x59`) — with **zero Chromium / Ultralight bloat**.
 
-![LightRGB Control Panel](docs/screenshots/dashboard.png)
+[![LightRGB 3D Showcase](docs/screenshots/demo-preview.gif)](https://github.com/jaloliddin-rus/LightRGB/releases/download/v0.2.0/lightrgb-showcase.mp4)
+
+*[Watch the full 1080p showcase video with audio (MP4)](https://github.com/jaloliddin-rus/LightRGB/releases/download/v0.2.0/lightrgb-showcase.mp4)*
 
 ## Quick Start (Portable Release)
 1. Extract `LightRGB-Portable-win-x64.zip` to a permanent folder (for example `C:\Tools\LightRGB`). *(No `.NET 10` installation required.)*
@@ -28,7 +30,8 @@ Lightweight native Windows RGB controller compatible with the **SignalRGB JavaSc
 * **Per-Device Brightness & Sync:** Every device card lets you choose **Animated / Static / Off**, individual **Brightness (`0–100%`)**, and **Sync** (or **Sync all** globally).
 * **Schedules:** Set times and days to switch effects, apply static colors, change brightness, or turn RGB off for all devices or specific devices (with startup and wake-from-sleep catch-up; requires Tray Mode).
 
-### Per-Device Controls & GPU Calibration
+### Control Panel & Per-Device Controls
+![LightRGB Control Panel](docs/screenshots/dashboard.png)
 ![GPU Calibration and Per-Device Controls](docs/screenshots/device-controls.png)
 
 ## Portable Mode & CLI Options
