@@ -17,6 +17,7 @@ public sealed class TrayHost : ApplicationContext
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _appIcon;
     private readonly ToolStripMenuItem _pauseItem;
+    private readonly ToolStripMenuItem _schedulesItem;
     private readonly ToolStripMenuItem _startupItem;
     private readonly UsbHotplugWatcher _hotplug;
 
@@ -39,15 +40,27 @@ public sealed class TrayHost : ApplicationContext
         }
 
         _pauseItem = new ToolStripMenuItem("Pause Effects", null, (_, _) => TogglePause());
+        _schedulesItem = new ToolStripMenuItem("Schedules Enabled", null, (_, _) => ToggleSchedules())
+        {
+            Checked = _manager.Config.GetSnapshot().SchedulesEnabled
+        };
         _startupItem = new ToolStripMenuItem("Run at Windows Startup", null, (_, _) => ToggleStartup())
         {
             Checked = StartupManager.IsEnabled()
         };
 
         var menu = new ContextMenuStrip();
+        menu.Opening += (_, _) =>
+        {
+            var cfg = _manager.Config.GetSnapshot();
+            _pauseItem.Checked = cfg.Paused;
+            _schedulesItem.Checked = cfg.SchedulesEnabled;
+            _startupItem.Checked = StartupManager.IsEnabled();
+        };
         menu.Items.Add("Open Control Panel", null, (_, _) => OpenWebUi());
         menu.Items.Add(effectsMenu);
         menu.Items.Add(_pauseItem);
+        menu.Items.Add(_schedulesItem);
         menu.Items.Add("Rescan Devices", null, (_, _) => _manager.RescanDevicesAsync(includeSmbus: true));
         menu.Items.Add("Import SignalRGB Plugins...", null, (_, _) => ImportPluginsFromInstaller());
         menu.Items.Add("Install PawnIO Driver (RAM)...", null, (_, _) => InstallPawnIoDriver());
@@ -73,6 +86,13 @@ public sealed class TrayHost : ApplicationContext
         bool paused = !_manager.Config.GetSnapshot().Paused;
         _manager.UpdateGlobalSettings(paused: paused);
         _pauseItem.Checked = paused;
+    }
+
+    private void ToggleSchedules()
+    {
+        bool next = !_manager.Config.GetSnapshot().SchedulesEnabled;
+        _manager.UpdateGlobalSettings(schedulesEnabled: next);
+        _schedulesItem.Checked = next;
     }
 
     private void ToggleStartup()

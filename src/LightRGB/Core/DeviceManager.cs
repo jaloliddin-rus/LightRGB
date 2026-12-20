@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Microsoft.Win32;
 using LightRGB.Effects;
 using LightRGB.Extraction;
 using LightRGB.Hardware;
@@ -46,9 +47,13 @@ public sealed class DeviceManager : IDisposable
     private int _scanFoundCount;
 
     private readonly ManualResetEventSlim _canvasWake = new(true);
+    private readonly ScheduleEngine _scheduleEngine;
+    private readonly ManualResetEventSlim _scheduleWake = new(false);
     private readonly CancellationTokenSource _cts = new();
     private readonly Stopwatch _canvasClock = Stopwatch.StartNew();
     private Thread? _canvasThread;
+    private Thread? _scheduleThread;
+    private bool _powerEventsSubscribed;
 
     private DateTime _lastCpuSampleTime = DateTime.UtcNow;
     private TimeSpan _lastCpuTotalTime = Process.GetCurrentProcess().TotalProcessorTime;
@@ -60,7 +65,8 @@ public sealed class DeviceManager : IDisposable
         CanvasEngine canvas,
         SystemInfoProvider systemInfo,
         PluginIndexDocument pluginIndex,
-        bool forceKeepLightsOn = false)
+        bool forceKeepLightsOn = false,
+        Func<DateTime>? clock = null)
     {
         _dataDir = dataDir;
         _pluginsDir = Path.Combine(dataDir, "plugins");
@@ -70,6 +76,7 @@ public sealed class DeviceManager : IDisposable
         _systemInfo = systemInfo;
         _pluginIndex = pluginIndex;
         _forceKeepLightsOn = forceKeepLightsOn;
+        _scheduleEngine = new ScheduleEngine(clock);
 
         _cachedMobo = _systemInfo.GetMotherboardInfo();
         _cachedPawnIo = _systemInfo.GetPawnIoStatus();
@@ -94,6 +101,9 @@ public sealed class DeviceManager : IDisposable
 
     public void Start(bool asyncInitialScan = false)
     {
+        foreach (var rule in _scheduleEngine.EvaluateStartupCatchUp(_configStore.GetSnapshot()))
+            ApplyScheduleRule(rule);
+
         if (asyncInitialScan)
             RescanDevicesAsync(includeSmbus: true);
         else
@@ -105,6 +115,20 @@ public sealed class DeviceManager : IDisposable
             Name = "LightRGB-Canvas"
         };
         _canvasThread.Start();
+
+        try
+        {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _powerEventsSubscribed = true;
+        }
+        catch { }
+
+        _scheduleThread = new Thread(ScheduleLoop)
+        {
+            IsBackground = true,
+            Name = "LightRGB-Scheduler"
+        };
+        _scheduleThread.Start();
     }
 
     public bool RescanDevicesAsync(bool includeSmbus = true)
@@ -423,12 +447,160 @@ public sealed class DeviceManager : IDisposable
         PushConfigToWorkers();
     }
 
-    public void UpdateGlobalSettings(int? targetFps = null, bool? skipShutdownBlackout = null, bool? paused = null, bool? startupApplyAndExit = null)
+    public void UpdateGlobalSettings(int? targetFps = null, bool? skipShutdownBlackout = null, bool? paused = null, bool? startupApplyAndExit = null, bool? schedulesEnabled = null)
     {
-        _configStore.UpdateGlobalSettings(targetFps, skipShutdownBlackout, paused, startupApplyAndExit: startupApplyAndExit);
+        _configStore.UpdateGlobalSettings(targetFps, skipShutdownBlackout, paused, startupApplyAndExit: startupApplyAndExit, schedulesEnabled: schedulesEnabled);
         if (startupApplyAndExit.HasValue && StartupManager.IsEnabled())
             StartupManager.SetEnabled(true, _dataDir, startupApplyAndExit.Value);
         PushConfigToWorkers();
+        _scheduleWake.Set();
+    }
+
+    public ScheduleRule UpsertSchedule(ScheduleRule rule)
+    {
+        var saved = _configStore.UpsertSchedule(rule);
+        _scheduleWake.Set();
+        return saved;
+    }
+
+    public bool DeleteSchedule(string id) => _configStore.DeleteSchedule(id);
+
+    public bool RunScheduleNow(string id)
+    {
+        var rule = _configStore.GetSchedule(id);
+        if (rule is null)
+            return false;
+
+        ApplyScheduleRule(rule);
+        return true;
+    }
+
+    public void ApplyScheduleRule(ScheduleRule rule)
+    {
+        if (!ScheduleEngine.TryNormalizeRule(rule, out var normalized, out _))
+            return;
+
+        var cfg = _configStore.GetSnapshot();
+        var targetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (normalized.AllDevices)
+        {
+            foreach (var id in cfg.Devices.Keys)
+                targetIds.Add(id);
+
+            lock (_workersLock)
+            {
+                foreach (var id in _workers.Keys)
+                    targetIds.Add(id);
+            }
+        }
+        else
+        {
+            foreach (var id in normalized.TargetDeviceIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                    targetIds.Add(id);
+            }
+        }
+
+        switch (normalized.Action)
+        {
+            case ScheduleActionType.TurnOff:
+                foreach (var id in targetIds)
+                    _configStore.UpdateDevice(id, d => d.Mode = DeviceRunMode.Off);
+                break;
+
+            case ScheduleActionType.SetColor:
+            {
+                if (normalized.AllDevices && normalized.Brightness.HasValue)
+                {
+                    var nextEffect = CloneEffect(cfg.Effect);
+                    nextEffect.Brightness = Math.Clamp(normalized.Brightness.Value, 0, 100);
+                    _canvas.UpdateSettings(nextEffect);
+                    _canvas.Tick(_canvasClock.Elapsed.TotalSeconds);
+                    _configStore.UpdateEffect(_canvas.GetSettingsSnapshot());
+                }
+
+                foreach (var id in targetIds)
+                {
+                    _configStore.UpdateDevice(id, d =>
+                    {
+                        d.Mode = DeviceRunMode.Static;
+                        d.StaticColor = normalized.PrimaryColor;
+                        if (normalized.Brightness.HasValue)
+                        {
+                            d.Brightness = Math.Clamp(normalized.Brightness.Value, 0, 100);
+                            if (!normalized.AllDevices)
+                                d.SyncBrightness = false;
+                        }
+                    });
+                }
+                break;
+            }
+
+            case ScheduleActionType.SetEffect:
+            {
+                var nextEffect = CloneEffect(cfg.Effect);
+                nextEffect.EffectName = normalized.EffectName;
+                nextEffect.PrimaryColor = normalized.PrimaryColor;
+                nextEffect.SecondaryColor = normalized.SecondaryColor;
+                if (normalized.AllDevices && normalized.Brightness.HasValue)
+                    nextEffect.Brightness = Math.Clamp(normalized.Brightness.Value, 0, 100);
+
+                _canvas.UpdateSettings(nextEffect);
+                _canvas.Tick(_canvasClock.Elapsed.TotalSeconds);
+                _configStore.UpdateEffect(_canvas.GetSettingsSnapshot());
+
+                foreach (var id in targetIds)
+                {
+                    _configStore.UpdateDevice(id, d =>
+                    {
+                        d.Mode = DeviceRunMode.Animated;
+                        if (normalized.Brightness.HasValue)
+                        {
+                            d.Brightness = Math.Clamp(normalized.Brightness.Value, 0, 100);
+                            if (!normalized.AllDevices)
+                                d.SyncBrightness = false;
+                        }
+                    });
+                }
+                break;
+            }
+        }
+
+        PushConfigToWorkers();
+        _scheduleEngine.RecordTriggered(normalized);
+    }
+
+    private static EffectSettings CloneEffect(EffectSettings src) => new()
+    {
+        EffectName = src.EffectName,
+        Speed = src.Speed,
+        Brightness = src.Brightness,
+        Direction = src.Direction,
+        PrimaryColor = src.PrimaryColor,
+        SecondaryColor = src.SecondaryColor
+    };
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+            _scheduleWake.Set();
+    }
+
+    private void ScheduleLoop()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            WaitHandle.WaitAny([_scheduleWake.WaitHandle, _cts.Token.WaitHandle], 5000);
+            if (_cts.IsCancellationRequested)
+                break;
+
+            _scheduleWake.Reset();
+            var due = _scheduleEngine.EvaluateTick(_configStore.GetSnapshot());
+            foreach (var rule in due)
+                ApplyScheduleRule(rule);
+        }
     }
 
     public void SetAllDevicesSyncBrightness(bool sync)
@@ -552,8 +724,17 @@ public sealed class DeviceManager : IDisposable
         List<object> devices;
         List<UnmatchedHidInfo> unmatched;
         bool allBrightnessSynced;
+        var knownMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in cfg.Devices)
+        {
+            string label = string.IsNullOrWhiteSpace(kv.Value.DisplayName) ? kv.Key : kv.Value.DisplayName;
+            knownMap[kv.Key] = label;
+        }
         lock (_workersLock)
         {
+            foreach (var w in _workers.Values)
+                knownMap[w.DeviceId] = string.IsNullOrWhiteSpace(w.DisplayName) ? w.DeviceId : w.DisplayName;
+
             allBrightnessSynced = _workers.Count > 0
                 ? _workers.Keys.All(id => !cfg.Devices.TryGetValue(id, out var d) || d.SyncBrightness)
                 : cfg.Devices.Values.All(d => d.SyncBrightness);
@@ -606,6 +787,13 @@ public sealed class DeviceManager : IDisposable
             skipShutdownBlackout = cfg.SkipShutdownBlackout,
             allBrightnessSynced,
             effect = cfg.Effect,
+            schedulesEnabled = cfg.SchedulesEnabled,
+            schedules = cfg.Schedules,
+            scheduleStatus = _scheduleEngine.GetStatus(cfg),
+            knownDevices = knownMap
+                .OrderBy(kv => kv.Value, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => new { deviceId = kv.Key, name = kv.Value })
+                .ToList(),
             scan = new
             {
                 isScanning = scanSnap.IsScanning,
@@ -633,8 +821,15 @@ public sealed class DeviceManager : IDisposable
 
     public void Dispose()
     {
+        if (_powerEventsSubscribed)
+        {
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+            _powerEventsSubscribed = false;
+        }
         _cts.Cancel();
+        _scheduleWake.Set();
         _canvasWake.Set();
+        try { _scheduleThread?.Join(1500); } catch { }
         try { _canvasThread?.Join(1500); } catch { }
         lock (_workersLock)
         {
@@ -660,6 +855,7 @@ public sealed class DeviceManager : IDisposable
             _nvGpuBuses.Clear();
         }
         _smbusScanGate.Dispose();
+        _scheduleWake.Dispose();
         _canvasWake.Dispose();
         _cts.Dispose();
     }

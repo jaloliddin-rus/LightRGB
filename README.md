@@ -26,6 +26,7 @@ Lightweight native Windows RGB controller compatible with the **SignalRGB JavaSc
 * **Tray Mode (default):** Keeps a tiny tray icon near the clock (~0% CPU when devices are set to `Static`). Double-click the tray icon (or `LightRGB.exe`) to open the Control Panel; right-click → **Exit** to close completely.
 * **Apply & Exit Mode (`0% RAM / 0% CPU`):** Check **Apply & exit on startup (0% RAM/CPU)** and **Keep lights on when exiting** in Engine Settings. At Windows logon, LightRGB silently applies your static colors across all devices and exits automatically.
 * **Per-Device Brightness & Sync:** Every device card lets you choose **Animated / Static / Off**, individual **Brightness (`0–100%`)**, and **Sync** (or **Sync all** globally).
+* **Schedules:** Set times and days to switch effects, apply static colors, change brightness, or turn RGB off for all devices or specific devices (with startup and wake-from-sleep catch-up; requires Tray Mode).
 
 ### Per-Device Controls & GPU Calibration
 ![GPU Calibration and Per-Device Controls](docs/screenshots/device-controls.png)

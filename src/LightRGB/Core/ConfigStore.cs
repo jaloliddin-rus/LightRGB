@@ -36,6 +36,8 @@ public sealed class AppConfig
     public bool Paused { get; set; } = false;
     public bool StartupApplyAndExit { get; set; } = false;
     public bool PawnIoPromptDismissed { get; set; } = false;
+    public bool SchedulesEnabled { get; set; } = true;
+    public List<ScheduleRule> Schedules { get; set; } = [];
     public Dictionary<string, DeviceConfig> Devices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -102,7 +104,7 @@ public sealed class ConfigStore : IDisposable
         }
     }
 
-    public void UpdateGlobalSettings(int? targetFps = null, bool? skipShutdownBlackout = null, bool? paused = null, int? webPort = null, bool? startupApplyAndExit = null, bool? pawnIoPromptDismissed = null)
+    public void UpdateGlobalSettings(int? targetFps = null, bool? skipShutdownBlackout = null, bool? paused = null, int? webPort = null, bool? startupApplyAndExit = null, bool? pawnIoPromptDismissed = null, bool? schedulesEnabled = null)
     {
         lock (_lock)
         {
@@ -112,7 +114,65 @@ public sealed class ConfigStore : IDisposable
             if (webPort.HasValue) _config.WebPort = Math.Clamp(webPort.Value, 1024, 65535);
             if (startupApplyAndExit.HasValue) _config.StartupApplyAndExit = startupApplyAndExit.Value;
             if (pawnIoPromptDismissed.HasValue) _config.PawnIoPromptDismissed = pawnIoPromptDismissed.Value;
+            if (schedulesEnabled.HasValue) _config.SchedulesEnabled = schedulesEnabled.Value;
             ScheduleSave();
+        }
+    }
+
+    public ScheduleRule UpsertSchedule(ScheduleRule rule)
+    {
+        if (!ScheduleEngine.TryNormalizeRule(rule, out var normalized, out string error))
+            throw new ArgumentException(error, nameof(rule));
+
+        lock (_lock)
+        {
+            int idx = _config.Schedules.FindIndex(s => string.Equals(s.Id, normalized.Id, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+                _config.Schedules[idx] = normalized;
+            else
+                _config.Schedules.Add(normalized);
+
+            _config.Schedules.Sort((a, b) =>
+            {
+                int cmp = string.Compare(a.Time, b.Time, StringComparison.Ordinal);
+                return cmp != 0 ? cmp : string.Compare(a.Id, b.Id, StringComparison.Ordinal);
+            });
+
+            ScheduleSave();
+            string json = JsonSerializer.Serialize(normalized, JsonOpts);
+            return JsonSerializer.Deserialize<ScheduleRule>(json, JsonOpts)!;
+        }
+    }
+
+    public bool DeleteSchedule(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return false;
+
+        lock (_lock)
+        {
+            int removed = _config.Schedules.RemoveAll(s => string.Equals(s.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (removed == 0)
+                return false;
+
+            ScheduleSave();
+            return true;
+        }
+    }
+
+    public ScheduleRule? GetSchedule(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return null;
+
+        lock (_lock)
+        {
+            var found = _config.Schedules.FirstOrDefault(s => string.Equals(s.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (found is null)
+                return null;
+
+            string json = JsonSerializer.Serialize(found, JsonOpts);
+            return JsonSerializer.Deserialize<ScheduleRule>(json, JsonOpts);
         }
     }
 

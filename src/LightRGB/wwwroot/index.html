@@ -144,7 +144,7 @@
       color: var(--muted);
       margin-bottom: 5px;
     }
-    select, input[type="number"], input[type="text"] {
+    select, input[type="number"], input[type="text"], input[type="time"] {
       width: 100%;
       background: var(--panel-2);
       color: var(--text);
@@ -224,6 +224,94 @@
       white-space: pre-wrap;
     }
     .muted { color: var(--muted); font-size: 12px; }
+    .warn-box {
+      display: none;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(245, 185, 66, 0.1);
+      border: 1px solid rgba(245, 185, 66, 0.4);
+      color: var(--warn);
+      font-size: 12px;
+    }
+    .warn-box.visible { display: block; }
+    .sched-list { display: flex; flex-direction: column; gap: 10px; }
+    .sched-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .sched-row.disabled { opacity: 0.6; }
+    .sched-main { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 200px; }
+    .sched-time { font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums; min-width: 52px; }
+    .sched-info { display: flex; flex-direction: column; gap: 4px; }
+    .sched-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    .sched-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+    .sched-badges .badge { margin-right: 0; }
+    .sched-actions { display: flex; gap: 6px; }
+    .sched-actions button { padding: 4px 10px; font-size: 12px; }
+    .swatch-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      flex-shrink: 0;
+    }
+    .sched-form {
+      display: none;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .sched-form.visible { display: block; }
+    .day-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .day-pill {
+      padding: 4px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .day-pill.active {
+      background: rgba(0, 180, 255, 0.18);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .dev-checks {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      max-height: 150px;
+      overflow-y: auto;
+    }
+    .dev-checks.visible { display: flex; }
+    .dev-check-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .dev-check-item input { width: auto; }
+    .sched-err { color: #ff6b6b; font-size: 12px; margin-bottom: 8px; display: none; }
+    .sched-err.visible { display: block; }
   </style>
 </head>
 <body>
@@ -335,6 +423,107 @@
         <div id="devices" class="device-grid"></div>
       </div>
 
+      <div class="card" style="margin-bottom: 16px;">
+        <h2>
+          <span class="row" style="gap:10px; flex-wrap:wrap;">
+            <span>Schedules</span>
+            <span id="schedNext" class="muted" style="font-weight:400;"></span>
+          </span>
+          <span class="row" style="gap:10px;">
+            <label style="margin:0; gap:5px; align-items:center; font-size:12px; font-weight:400; color:var(--muted); cursor:pointer;">
+              <input id="schedMasterEnabled" type="checkbox" checked style="width:auto;" />
+              Enabled
+            </label>
+            <button id="btnAddSched" type="button">+ Add Schedule</button>
+          </span>
+        </h2>
+
+        <div id="schedApplyExitWarn" class="warn-box">
+          Apply &amp; exit on startup is enabled. Schedules only run while LightRGB stays open in the system tray.
+        </div>
+
+        <div id="schedForm" class="sched-form">
+          <input id="schedId" type="hidden" />
+          <div class="row" style="flex-wrap:wrap; margin-bottom:10px;">
+            <div class="field" style="flex:2; min-width:160px; margin-bottom:0;">
+              <label><span>Name</span></label>
+              <input id="schedName" type="text" maxlength="80" placeholder="e.g. Night off" />
+            </div>
+            <div class="field" style="flex:1; min-width:110px; margin-bottom:0;">
+              <label><span>Time</span></label>
+              <input id="schedTime" type="time" value="22:00" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label><span>Repeat Days</span><span id="lblSchedDays" class="muted">Every day</span></label>
+            <div id="schedDays" class="day-pills">
+              <button type="button" class="day-pill active" data-day="Sun">Sun</button>
+              <button type="button" class="day-pill active" data-day="Mon">Mon</button>
+              <button type="button" class="day-pill active" data-day="Tue">Tue</button>
+              <button type="button" class="day-pill active" data-day="Wed">Wed</button>
+              <button type="button" class="day-pill active" data-day="Thu">Thu</button>
+              <button type="button" class="day-pill active" data-day="Fri">Fri</button>
+              <button type="button" class="day-pill active" data-day="Sat">Sat</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label><span>Action</span></label>
+            <select id="schedAction">
+              <option value="TurnOff">Turn Off</option>
+              <option value="SetColor">Set Color</option>
+              <option value="SetEffect">Set Effect</option>
+            </select>
+          </div>
+
+          <div id="schedEffectRow" class="field" style="display:none;">
+            <label><span>Effect</span></label>
+            <select id="schedEffectName"></select>
+          </div>
+
+          <div id="schedColorRow" class="field row" style="display:none;">
+            <div style="flex:1;">
+              <label><span>Primary Color</span></label>
+              <input id="schedPrimaryColor" type="color" value="#009BDE" />
+            </div>
+            <div id="schedSecondaryWrap" style="flex:1; display:none;">
+              <label><span>Secondary Color</span></label>
+              <input id="schedSecondaryColor" type="color" value="#FF2A85" />
+            </div>
+          </div>
+
+          <div id="schedBrightRow" class="field" style="display:none;">
+            <label>
+              <span class="row" style="gap:6px;">
+                <input id="schedUseBright" type="checkbox" style="width:auto;" />
+                <span>Set brightness</span>
+              </span>
+              <span id="lblSchedBright">100%</span>
+            </label>
+            <input id="schedBright" type="range" min="0" max="100" value="100" disabled />
+          </div>
+
+          <div class="field">
+            <label style="justify-content:flex-start; gap:6px; cursor:pointer; color:var(--text);">
+              <input id="schedAllDevices" type="checkbox" checked style="width:auto;" />
+              <span>All devices</span>
+            </label>
+            <div id="schedDeviceChecks" class="dev-checks"></div>
+          </div>
+
+          <div id="schedFormErr" class="sched-err"></div>
+          <div class="row">
+            <button id="btnSaveSched" type="button" class="active">Save Schedule</button>
+            <button id="btnCancelSched" type="button">Cancel</button>
+          </div>
+        </div>
+
+        <div id="schedList" class="sched-list">
+          <div class="muted">No schedules yet. Click &ldquo;+ Add Schedule&rdquo; to automate your lighting.</div>
+        </div>
+      </div>
+
       <div class="card">
         <h2>Other Detected HID Devices <span class="muted">(Unmatched)</span></h2>
         <div id="unmatched" class="muted">None</div>
@@ -372,11 +561,39 @@
       devices: document.getElementById("devices"),
       devCount: document.getElementById("devCount"),
       unmatched: document.getElementById("unmatched"),
-      preview: document.getElementById("preview")
+      preview: document.getElementById("preview"),
+      schedNext: document.getElementById("schedNext"),
+      schedMasterEnabled: document.getElementById("schedMasterEnabled"),
+      btnAddSched: document.getElementById("btnAddSched"),
+      schedApplyExitWarn: document.getElementById("schedApplyExitWarn"),
+      schedForm: document.getElementById("schedForm"),
+      schedId: document.getElementById("schedId"),
+      schedName: document.getElementById("schedName"),
+      schedTime: document.getElementById("schedTime"),
+      schedDays: document.getElementById("schedDays"),
+      lblSchedDays: document.getElementById("lblSchedDays"),
+      schedAction: document.getElementById("schedAction"),
+      schedEffectRow: document.getElementById("schedEffectRow"),
+      schedEffectName: document.getElementById("schedEffectName"),
+      schedColorRow: document.getElementById("schedColorRow"),
+      schedPrimaryColor: document.getElementById("schedPrimaryColor"),
+      schedSecondaryWrap: document.getElementById("schedSecondaryWrap"),
+      schedSecondaryColor: document.getElementById("schedSecondaryColor"),
+      schedBrightRow: document.getElementById("schedBrightRow"),
+      schedUseBright: document.getElementById("schedUseBright"),
+      schedBright: document.getElementById("schedBright"),
+      lblSchedBright: document.getElementById("lblSchedBright"),
+      schedAllDevices: document.getElementById("schedAllDevices"),
+      schedDeviceChecks: document.getElementById("schedDeviceChecks"),
+      schedFormErr: document.getElementById("schedFormErr"),
+      btnSaveSched: document.getElementById("btnSaveSched"),
+      btnCancelSched: document.getElementById("btnCancelSched"),
+      schedList: document.getElementById("schedList")
     };
 
     let lastStatus = null;
     let lastDeviceSig = "__unset__";
+    let lastScheduleSig = "__unset__";
     let statusInFlight = false;
     let canvasInFlight = false;
     let statusPollTimer = null;
@@ -466,6 +683,273 @@
     els.btnStartup.onclick = () => api("/api/startup", "POST", {
       enabled: !(lastStatus && lastStatus.startupEnabled)
     }).then(refreshStatus);
+
+    const ALL_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+    function formatDaysLabel(days) {
+      if (!days || days.length === 0 || days.length === 7) return "Every day";
+      const s = [...days];
+      const key = ALL_DAYS.filter(d => s.includes(d)).join(",");
+      if (key === "Mon,Tue,Wed,Thu,Fri") return "Weekdays";
+      if (key === "Sun,Sat") return "Weekends";
+      return ALL_DAYS.filter(d => s.includes(d)).join(", ");
+    }
+
+    function getSelectedDays() {
+      const selected = Array.from(els.schedDays.querySelectorAll(".day-pill.active")).map(b => b.dataset.day);
+      return selected.length === 7 ? [] : selected;
+    }
+
+    function setSelectedDays(days) {
+      const activeSet = (!days || days.length === 0) ? new Set(ALL_DAYS) : new Set(days);
+      els.schedDays.querySelectorAll(".day-pill").forEach(b => {
+        b.classList.toggle("active", activeSet.has(b.dataset.day));
+      });
+      els.lblSchedDays.textContent = formatDaysLabel(days && days.length === 7 ? [] : days);
+    }
+
+    function updateSchedActionFields() {
+      const act = els.schedAction.value;
+      els.schedEffectRow.style.display = act === "SetEffect" ? "block" : "none";
+      els.schedColorRow.style.display = (act === "SetColor" || act === "SetEffect") ? "flex" : "none";
+      els.schedSecondaryWrap.style.display = act === "SetEffect" ? "block" : "none";
+      els.schedBrightRow.style.display = (act === "SetColor" || act === "SetEffect") ? "block" : "none";
+      els.schedBright.disabled = !els.schedUseBright.checked;
+    }
+
+    function renderSchedDeviceChecks(knownDevices, selectedIds) {
+      const map = new Map();
+      for (const d of (knownDevices || [])) {
+        map.set(d.deviceId.toLowerCase(), { deviceId: d.deviceId, name: d.name || d.deviceId });
+      }
+      for (const id of (selectedIds || [])) {
+        if (!map.has(id.toLowerCase())) {
+          map.set(id.toLowerCase(), { deviceId: id, name: `${id} (offline)` });
+        }
+      }
+      const chosen = new Set((selectedIds || []).map(x => x.toLowerCase()));
+      const items = Array.from(map.values());
+      if (items.length === 0) {
+        els.schedDeviceChecks.innerHTML = `<div class="muted">No devices known yet.</div>`;
+        return;
+      }
+      els.schedDeviceChecks.innerHTML = items.map(d => `
+        <label class="dev-check-item">
+          <input type="checkbox" class="sched-dev-chk" value="${escapeHtml(d.deviceId)}" ${chosen.has(d.deviceId.toLowerCase()) ? "checked" : ""} />
+          <span>${escapeHtml(d.name)} <span class="muted">(${escapeHtml(d.deviceId)})</span></span>
+        </label>
+      `).join("");
+    }
+
+    function showSchedError(msg) {
+      if (msg) {
+        els.schedFormErr.textContent = msg;
+        els.schedFormErr.classList.add("visible");
+      } else {
+        els.schedFormErr.textContent = "";
+        els.schedFormErr.classList.remove("visible");
+      }
+    }
+
+    function openSchedForm(rule = null) {
+      showSchedError("");
+      const known = (lastStatus && lastStatus.knownDevices) || [];
+      if (rule) {
+        els.schedId.value = rule.id || "";
+        els.schedName.value = rule.name || "";
+        els.schedTime.value = rule.time || "22:00";
+        setSelectedDays(rule.days || []);
+        els.schedAction.value = rule.action || "TurnOff";
+        if (els.schedEffectName.options.length > 0) {
+          els.schedEffectName.value = rule.effectName || els.schedEffectName.options[0].value;
+        }
+        els.schedPrimaryColor.value = rule.primaryColor || "#009BDE";
+        els.schedSecondaryColor.value = rule.secondaryColor || "#FF2A85";
+        const hasBright = rule.brightness !== null && rule.brightness !== undefined;
+        els.schedUseBright.checked = hasBright;
+        els.schedBright.value = hasBright ? rule.brightness : 100;
+        els.lblSchedBright.textContent = `${els.schedBright.value}%`;
+        els.schedAllDevices.checked = rule.allDevices !== false;
+        renderSchedDeviceChecks(known, rule.targetDeviceIds || []);
+      } else {
+        els.schedId.value = "";
+        els.schedName.value = "";
+        els.schedTime.value = "22:00";
+        setSelectedDays([]);
+        els.schedAction.value = "TurnOff";
+        if (els.schedEffectName.options.length > 0) {
+          els.schedEffectName.value = els.schedEffectName.options[0].value;
+        }
+        els.schedPrimaryColor.value = els.primaryColor.value || "#009BDE";
+        els.schedSecondaryColor.value = els.secondaryColor.value || "#FF2A85";
+        els.schedUseBright.checked = false;
+        els.schedBright.value = 100;
+        els.lblSchedBright.textContent = "100%";
+        els.schedAllDevices.checked = true;
+        renderSchedDeviceChecks(known, []);
+      }
+      els.schedDeviceChecks.classList.toggle("visible", !els.schedAllDevices.checked);
+      updateSchedActionFields();
+      els.schedForm.classList.add("visible");
+      els.schedName.focus();
+    }
+
+    function closeSchedForm() {
+      showSchedError("");
+      els.schedForm.classList.remove("visible");
+    }
+
+    els.schedMasterEnabled.onchange = () => {
+      api("/api/settings", "POST", { schedulesEnabled: els.schedMasterEnabled.checked }).then(refreshStatus).catch(() => {});
+    };
+    els.btnAddSched.onclick = () => openSchedForm(null);
+    els.btnCancelSched.onclick = closeSchedForm;
+    els.schedAction.onchange = updateSchedActionFields;
+    els.schedUseBright.onchange = () => { els.schedBright.disabled = !els.schedUseBright.checked; };
+    els.schedBright.oninput = () => { els.lblSchedBright.textContent = `${els.schedBright.value}%`; };
+    els.schedAllDevices.onchange = () => {
+      els.schedDeviceChecks.classList.toggle("visible", !els.schedAllDevices.checked);
+    };
+    els.schedDays.querySelectorAll(".day-pill").forEach(btn => {
+      btn.onclick = () => {
+        btn.classList.toggle("active");
+        const active = Array.from(els.schedDays.querySelectorAll(".day-pill.active")).map(b => b.dataset.day);
+        if (active.length === 0) {
+          btn.classList.add("active");
+          return;
+        }
+        els.lblSchedDays.textContent = formatDaysLabel(active.length === 7 ? [] : active);
+      };
+    });
+
+    els.btnSaveSched.onclick = async () => {
+      showSchedError("");
+      const allDev = els.schedAllDevices.checked;
+      const targetIds = allDev
+        ? []
+        : Array.from(els.schedDeviceChecks.querySelectorAll(".sched-dev-chk:checked")).map(c => c.value);
+      if (!allDev && targetIds.length === 0) {
+        showSchedError("Select at least one device or choose All devices.");
+        return;
+      }
+
+      const payload = {
+        id: els.schedId.value || "",
+        name: els.schedName.value.trim(),
+        enabled: true,
+        time: els.schedTime.value,
+        days: getSelectedDays(),
+        action: els.schedAction.value,
+        allDevices: allDev,
+        targetDeviceIds: targetIds,
+        effectName: els.schedEffectName.value || "Rainbow Wave",
+        primaryColor: els.schedPrimaryColor.value,
+        secondaryColor: els.schedSecondaryColor.value,
+        brightness: (els.schedAction.value !== "TurnOff" && els.schedUseBright.checked) ? Number(els.schedBright.value) : null
+      };
+
+      if (payload.id && lastStatus && lastStatus.schedules) {
+        const existing = lastStatus.schedules.find(x => x.id === payload.id);
+        if (existing) payload.enabled = existing.enabled;
+      }
+
+      try {
+        const res = await fetch("/api/schedules", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showSchedError(data.error || "Could not save schedule.");
+          return;
+        }
+        closeSchedForm();
+        refreshStatus();
+      } catch {
+        showSchedError("Network error while saving schedule.");
+      }
+    };
+
+    function computeScheduleSig(schedules, knownDevices) {
+      return JSON.stringify(schedules || []) + "||" + (knownDevices || []).map(d => `${d.deviceId}:${d.name}`).join(",");
+    }
+
+    function renderSchedules(schedules, knownDevices) {
+      const sig = computeScheduleSig(schedules, knownDevices);
+      if (sig === lastScheduleSig) return;
+      lastScheduleSig = sig;
+
+      const list = schedules || [];
+      if (list.length === 0) {
+        els.schedList.innerHTML = `<div class="muted">No schedules yet. Click &ldquo;+ Add Schedule&rdquo; to automate your lighting.</div>`;
+        return;
+      }
+
+      const nameMap = new Map();
+      for (const d of (knownDevices || [])) {
+        nameMap.set(d.deviceId.toLowerCase(), d.name || d.deviceId);
+      }
+
+      els.schedList.innerHTML = list.map(r => {
+        const actLabel = r.action === "TurnOff"
+          ? "Turn Off"
+          : r.action === "SetColor"
+            ? `Color ${r.primaryColor}`
+            : r.effectName;
+        const displayName = r.name ? `${r.name}` : actLabel;
+        const showSub = r.name ? ` &bull; ${escapeHtml(actLabel)}` : "";
+        const swatch = r.action === "TurnOff"
+          ? ""
+          : `<span class="swatch-dot" style="background:${escapeHtml(r.primaryColor)};"></span>`;
+        const brightBadge = (r.action !== "TurnOff" && r.brightness !== null && r.brightness !== undefined)
+          ? `<span class="badge">${escapeHtml(r.brightness)}%</span>`
+          : "";
+        const daysBadge = `<span class="badge">${escapeHtml(formatDaysLabel(r.days))}</span>`;
+        const targetLabel = r.allDevices !== false
+          ? "All devices"
+          : (r.targetDeviceIds || []).map(id => nameMap.get(id.toLowerCase()) || id).join(", ") || "No devices";
+        const targetBadge = `<span class="badge">${escapeHtml(targetLabel)}</span>`;
+
+        return `
+          <div class="sched-row ${r.enabled ? "" : "disabled"}" data-sched-id="${escapeHtml(r.id)}">
+            <div class="sched-main">
+              <input type="checkbox" class="sched-toggle" data-id="${escapeHtml(r.id)}" ${r.enabled ? "checked" : ""} style="width:auto;" />
+              <span class="sched-time">${escapeHtml(r.time)}</span>
+              <div class="sched-info">
+                <div class="sched-title">${swatch}<span>${escapeHtml(displayName)}${showSub ? `<span class="muted" style="font-weight:400;">${showSub}</span>` : ""}</span></div>
+                <div class="sched-badges">${brightBadge}${daysBadge}${targetBadge}</div>
+              </div>
+            </div>
+            <div class="sched-actions">
+              <button type="button" class="sched-run" data-id="${escapeHtml(r.id)}">Run</button>
+              <button type="button" class="sched-edit" data-id="${escapeHtml(r.id)}">Edit</button>
+              <button type="button" class="sched-del" data-id="${escapeHtml(r.id)}">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      els.schedList.querySelectorAll(".sched-toggle").forEach(chk => {
+        chk.onchange = () => {
+          const rule = (lastStatus?.schedules || []).find(x => x.id === chk.dataset.id);
+          if (!rule) return;
+          api("/api/schedules", "POST", { ...rule, enabled: chk.checked }).then(refreshStatus).catch(() => {});
+        };
+      });
+      els.schedList.querySelectorAll(".sched-run").forEach(btn => {
+        btn.onclick = () => api(`/api/schedules/${encodeURIComponent(btn.dataset.id)}/run`, "POST", {}).then(refreshStatus).catch(() => {});
+      });
+      els.schedList.querySelectorAll(".sched-edit").forEach(btn => {
+        btn.onclick = () => {
+          const rule = (lastStatus?.schedules || []).find(x => x.id === btn.dataset.id);
+          if (rule) openSchedForm(rule);
+        };
+      });
+      els.schedList.querySelectorAll(".sched-del").forEach(btn => {
+        btn.onclick = () => api(`/api/schedules/${encodeURIComponent(btn.dataset.id)}/delete`, "POST", {}).then(refreshStatus).catch(() => {});
+      });
+    }
 
     function escapeHtml(s) {
       return String(s || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
@@ -787,6 +1271,12 @@
         if (els.effectName.options.length === 0 && s.availableEffects) {
           els.effectName.innerHTML = s.availableEffects.map(e => `<option value="${escapeHtml(e)}">${escapeHtml(e)}</option>`).join("");
         }
+        if (els.schedEffectName.options.length === 0 && s.availableEffects) {
+          els.schedEffectName.innerHTML = s.availableEffects
+            .filter(e => e !== "Off")
+            .map(e => `<option value="${escapeHtml(e)}">${escapeHtml(e)}</option>`)
+            .join("");
+        }
 
         if (document.activeElement !== els.effectName) els.effectName.value = s.effect.effectName;
         if (document.activeElement !== els.brightness) {
@@ -821,6 +1311,23 @@
         els.sysInfo.innerHTML = `<div><strong>Board:</strong> ${escapeHtml(mobo)}</div><div><strong>PawnIO:</strong> ${escapeHtml(pawn)}</div>${smbusLine}${gpuLine}${nvLine}${pciHtml}`;
 
         renderDevices(s.devices || []);
+
+        if (document.activeElement !== els.schedMasterEnabled && s.schedulesEnabled !== undefined) {
+          els.schedMasterEnabled.checked = Boolean(s.schedulesEnabled);
+        }
+        const scheds = s.schedules || [];
+        const activeSchedCount = s.schedulesEnabled !== false ? scheds.filter(x => x.enabled).length : 0;
+        els.schedApplyExitWarn.classList.toggle("visible", Boolean(s.startupApplyAndExit) && activeSchedCount > 0);
+        const st = s.scheduleStatus;
+        if (st && st.nextTrigger) {
+          const nt = st.nextTrigger;
+          els.schedNext.textContent = `Next: ${nt.name} at ${nt.time} (${nt.dayLabel}, in ${nt.inMinutes}m)`;
+        } else if (st && st.lastTriggeredAt && st.lastTriggeredRuleName) {
+          els.schedNext.textContent = `Last: ${st.lastTriggeredRuleName} at ${st.lastTriggeredAt}`;
+        } else {
+          els.schedNext.textContent = s.schedulesEnabled === false ? "Paused" : "";
+        }
+        renderSchedules(scheds, s.knownDevices || []);
 
         const um = s.unmatchedHid || [];
         els.unmatched.innerHTML = um.length === 0

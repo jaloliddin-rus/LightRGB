@@ -156,12 +156,75 @@ public sealed class WebUiServer : IDisposable
             bool? startupApplyAndExit = root.TryGetProperty("startupApplyAndExit", out var saeEl) && (saeEl.ValueKind == JsonValueKind.True || saeEl.ValueKind == JsonValueKind.False)
                 ? saeEl.GetBoolean()
                 : null;
-            if (fps.HasValue || skip.HasValue || paused.HasValue || startupApplyAndExit.HasValue)
-                _manager.UpdateGlobalSettings(fps, skip, paused, startupApplyAndExit);
+            bool? schedulesEnabled = root.TryGetProperty("schedulesEnabled", out var seEl) && (seEl.ValueKind == JsonValueKind.True || seEl.ValueKind == JsonValueKind.False)
+                ? seEl.GetBoolean()
+                : null;
+            if (fps.HasValue || skip.HasValue || paused.HasValue || startupApplyAndExit.HasValue || schedulesEnabled.HasValue)
+                _manager.UpdateGlobalSettings(fps, skip, paused, startupApplyAndExit, schedulesEnabled);
             if (root.TryGetProperty("syncAllBrightness", out var sabEl) && (sabEl.ValueKind == JsonValueKind.True || sabEl.ValueKind == JsonValueKind.False))
                 _manager.SetAllDevicesSyncBrightness(sabEl.GetBoolean());
             SendJson(stream, 200, new { ok = true });
             return;
+        }
+
+        if (method == "POST" && path == "/api/schedules")
+        {
+            ScheduleRule? req;
+            try
+            {
+                req = JsonSerializer.Deserialize<ScheduleRule>(body, JsonOpts);
+            }
+            catch (JsonException)
+            {
+                SendJson(stream, 400, new { error = "Invalid JSON" });
+                return;
+            }
+            if (req is null)
+            {
+                SendJson(stream, 400, new { error = "Invalid JSON" });
+                return;
+            }
+
+            try
+            {
+                var saved = _manager.UpsertSchedule(req);
+                SendJson(stream, 200, new { ok = true, schedule = saved });
+            }
+            catch (ArgumentException ex)
+            {
+                SendJson(stream, 400, new { error = ex.Message });
+            }
+            return;
+        }
+
+        if (method == "DELETE" && path.StartsWith("/api/schedules/", StringComparison.OrdinalIgnoreCase))
+        {
+            string schedId = Uri.UnescapeDataString(path["/api/schedules/".Length..]);
+            bool deleted = _manager.DeleteSchedule(schedId);
+            SendJson(stream, 200, new { ok = true, deleted });
+            return;
+        }
+
+        if (method == "POST" && path.StartsWith("/api/schedules/", StringComparison.OrdinalIgnoreCase))
+        {
+            string rest = path["/api/schedules/".Length..];
+            if (rest.EndsWith("/delete", StringComparison.OrdinalIgnoreCase))
+            {
+                string schedId = Uri.UnescapeDataString(rest[..^"/delete".Length]);
+                bool deleted = _manager.DeleteSchedule(schedId);
+                SendJson(stream, 200, new { ok = true, deleted });
+                return;
+            }
+            if (rest.EndsWith("/run", StringComparison.OrdinalIgnoreCase))
+            {
+                string schedId = Uri.UnescapeDataString(rest[..^"/run".Length]);
+                bool ok = _manager.RunScheduleNow(schedId);
+                if (ok)
+                    SendJson(stream, 200, new { ok = true });
+                else
+                    SendJson(stream, 404, new { error = "Schedule not found" });
+                return;
+            }
         }
 
         if (method == "POST" && path.StartsWith("/api/devices/", StringComparison.OrdinalIgnoreCase))
@@ -327,7 +390,7 @@ public sealed class WebUiServer : IDisposable
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {body.Length}\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" +
             "Access-Control-Allow-Headers: Content-Type\r\n" +
             "Connection: close\r\n\r\n";
 

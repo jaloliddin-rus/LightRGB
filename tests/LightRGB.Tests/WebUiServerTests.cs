@@ -40,6 +40,9 @@ public sealed class WebUiServerTests : IDisposable
         Assert.Contains("scanBanner", html);
         Assert.Contains("syncAllBright", html);
         Assert.Contains("startupApplyExit", html);
+        Assert.Contains("schedList", html);
+        Assert.Contains("btnAddSched", html);
+        Assert.Contains("schedApplyExitWarn", html);
 
         var statusJson = await http.GetStringAsync("/api/status");
         using (var doc = JsonDocument.Parse(statusJson))
@@ -51,6 +54,11 @@ public sealed class WebUiServerTests : IDisposable
             Assert.True(doc.RootElement.TryGetProperty("startupMode", out _));
             Assert.True(doc.RootElement.TryGetProperty("startupApplyAndExit", out var saeEl));
             Assert.False(saeEl.GetBoolean());
+            Assert.True(doc.RootElement.TryGetProperty("schedulesEnabled", out var seEl));
+            Assert.True(seEl.GetBoolean());
+            Assert.True(doc.RootElement.TryGetProperty("schedules", out _));
+            Assert.True(doc.RootElement.TryGetProperty("scheduleStatus", out _));
+            Assert.True(doc.RootElement.TryGetProperty("knownDevices", out _));
             Assert.True(doc.RootElement.TryGetProperty("scan", out var scanEl));
             Assert.True(scanEl.TryGetProperty("percent", out _));
             Assert.True(scanEl.TryGetProperty("stage", out _));
@@ -108,6 +116,64 @@ public sealed class WebUiServerTests : IDisposable
         var saeResp = await http.PostAsync("/api/settings", new StringContent("{\"startupApplyAndExit\":true}", Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, saeResp.StatusCode);
         Assert.True(config.GetSnapshot().StartupApplyAndExit);
+
+        // Verify schedules CRUD, validation, run, and master toggle
+        var badSched = await http.PostAsync("/api/schedules", new StringContent("{\"time\":\"99:00\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, badSched.StatusCode);
+
+        var createPayload = new ScheduleRule
+        {
+            Name = "Night Off",
+            Time = "23:00",
+            Action = ScheduleActionType.SetColor,
+            AllDevices = false,
+            TargetDeviceIds = ["TEST:0001"],
+            PrimaryColor = "#FF00AA",
+            Brightness = 40
+        };
+        var createResp = await http.PostAsync("/api/schedules", new StringContent(JsonSerializer.Serialize(createPayload), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, createResp.StatusCode);
+        string createdId;
+        using (var cdoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync()))
+        {
+            createdId = cdoc.RootElement.GetProperty("schedule").GetProperty("id").GetString()!;
+            Assert.False(string.IsNullOrWhiteSpace(createdId));
+        }
+
+        // Update existing rule
+        createPayload.Id = createdId;
+        createPayload.PrimaryColor = "#00FFAA";
+        var updateResp = await http.PostAsync("/api/schedules", new StringContent(JsonSerializer.Serialize(createPayload), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, updateResp.StatusCode);
+        Assert.Single(config.GetSnapshot().Schedules);
+        Assert.Equal("#00FFAA", config.GetSnapshot().Schedules[0].PrimaryColor);
+
+        // Run schedule immediately
+        var runResp = await http.PostAsync($"/api/schedules/{Uri.EscapeDataString(createdId)}/run", new StringContent("{}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, runResp.StatusCode);
+        Assert.Equal("#00FFAA", config.GetSnapshot().Devices["TEST:0001"].StaticColor);
+        Assert.Equal(40, config.GetSnapshot().Devices["TEST:0001"].Brightness);
+
+        // Toggle schedulesEnabled = false
+        var seOffResp = await http.PostAsync("/api/settings", new StringContent("{\"schedulesEnabled\":false}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, seOffResp.StatusCode);
+        Assert.False(config.GetSnapshot().SchedulesEnabled);
+
+        // Delete via POST /delete
+        var delResp = await http.PostAsync($"/api/schedules/{Uri.EscapeDataString(createdId)}/delete", new StringContent("{}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, delResp.StatusCode);
+        Assert.Empty(config.GetSnapshot().Schedules);
+
+        // Create and delete via HTTP DELETE
+        var create2Resp = await http.PostAsync("/api/schedules", new StringContent("{\"time\":\"08:00\",\"action\":\"TurnOff\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, create2Resp.StatusCode);
+        string createdId2;
+        using (var cdoc2 = JsonDocument.Parse(await create2Resp.Content.ReadAsStringAsync()))
+            createdId2 = cdoc2.RootElement.GetProperty("schedule").GetProperty("id").GetString()!;
+
+        var httpDelResp = await http.DeleteAsync($"/api/schedules/{Uri.EscapeDataString(createdId2)}");
+        Assert.Equal(HttpStatusCode.OK, httpDelResp.StatusCode);
+        Assert.Empty(config.GetSnapshot().Schedules);
     }
 
     [Fact]
