@@ -38,6 +38,7 @@ public sealed class AppConfig
     public bool PawnIoPromptDismissed { get; set; } = false;
     public bool SchedulesEnabled { get; set; } = true;
     public List<ScheduleRule> Schedules { get; set; } = [];
+    public Dictionary<string, ActiveScheduleWindow> ActiveScheduleWindows { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, DeviceConfig> Devices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -176,6 +177,150 @@ public sealed class ConfigStore : IDisposable
         }
     }
 
+    public void SaveActiveScheduleWindow(ActiveScheduleWindow window)
+    {
+        if (window is null || string.IsNullOrWhiteSpace(window.RuleId))
+            return;
+
+        lock (_lock)
+        {
+            string json = JsonSerializer.Serialize(window, JsonOpts);
+            var clone = JsonSerializer.Deserialize<ActiveScheduleWindow>(json, JsonOpts)!;
+            clone.SavedDevices = new Dictionary<string, DeviceSavedState>(clone.SavedDevices, StringComparer.OrdinalIgnoreCase);
+            _config.ActiveScheduleWindows[clone.RuleId] = clone;
+            ScheduleSave();
+        }
+    }
+
+    public void UpdateActiveScheduleWindowEnd(string ruleId, DateTime? scheduledEndAt)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+            return;
+
+        lock (_lock)
+        {
+            if (_config.ActiveScheduleWindows.TryGetValue(ruleId.Trim(), out var win) && win.ScheduledEndAt != scheduledEndAt)
+            {
+                win.ScheduledEndAt = scheduledEndAt;
+                ScheduleSave();
+            }
+        }
+    }
+
+    public ActiveScheduleWindow? GetActiveScheduleWindow(string ruleId)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+            return null;
+
+        lock (_lock)
+        {
+            if (!_config.ActiveScheduleWindows.TryGetValue(ruleId.Trim(), out var win))
+                return null;
+
+            string json = JsonSerializer.Serialize(win, JsonOpts);
+            var clone = JsonSerializer.Deserialize<ActiveScheduleWindow>(json, JsonOpts)!;
+            clone.SavedDevices = new Dictionary<string, DeviceSavedState>(clone.SavedDevices, StringComparer.OrdinalIgnoreCase);
+            return clone;
+        }
+    }
+
+    public bool TryTakeActiveScheduleWindow(string ruleId, out ActiveScheduleWindow? window)
+    {
+        window = null;
+        if (string.IsNullOrWhiteSpace(ruleId))
+            return false;
+
+        lock (_lock)
+        {
+            string key = ruleId.Trim();
+            if (!_config.ActiveScheduleWindows.TryGetValue(key, out var found))
+                return false;
+
+            string json = JsonSerializer.Serialize(found, JsonOpts);
+            var clone = JsonSerializer.Deserialize<ActiveScheduleWindow>(json, JsonOpts)!;
+            clone.SavedDevices = new Dictionary<string, DeviceSavedState>(clone.SavedDevices, StringComparer.OrdinalIgnoreCase);
+            _config.ActiveScheduleWindows.Remove(key);
+            ScheduleSave();
+            window = clone;
+            return true;
+        }
+    }
+
+    public void ClearDeviceFromActiveWindows(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+            return;
+
+        lock (_lock)
+        {
+            bool changed = false;
+            var toRemove = new List<string>();
+            foreach (var (ruleId, win) in _config.ActiveScheduleWindows)
+            {
+                if (win.SavedDevices.Remove(deviceId))
+                {
+                    changed = true;
+                    if (win.SavedDevices.Count == 0 && !win.SaveEffect)
+                        toRemove.Add(ruleId);
+                }
+            }
+            foreach (var id in toRemove)
+                _config.ActiveScheduleWindows.Remove(id);
+
+            if (changed)
+                ScheduleSave();
+        }
+    }
+
+    public void ClearAllDevicesFromActiveWindows()
+    {
+        lock (_lock)
+        {
+            bool changed = false;
+            var toRemove = new List<string>();
+            foreach (var (ruleId, win) in _config.ActiveScheduleWindows)
+            {
+                if (win.SavedDevices.Count > 0)
+                {
+                    win.SavedDevices.Clear();
+                    changed = true;
+                }
+                if (!win.SaveEffect)
+                    toRemove.Add(ruleId);
+            }
+            foreach (var id in toRemove)
+                _config.ActiveScheduleWindows.Remove(id);
+
+            if (changed)
+                ScheduleSave();
+        }
+    }
+
+    public void ClearEffectFromActiveWindows()
+    {
+        lock (_lock)
+        {
+            bool changed = false;
+            var toRemove = new List<string>();
+            foreach (var (ruleId, win) in _config.ActiveScheduleWindows)
+            {
+                if (win.SaveEffect || win.SavedEffect is not null)
+                {
+                    win.SaveEffect = false;
+                    win.SavedEffect = null;
+                    changed = true;
+                }
+                if (win.SavedDevices.Count == 0)
+                    toRemove.Add(ruleId);
+            }
+            foreach (var id in toRemove)
+                _config.ActiveScheduleWindows.Remove(id);
+
+            if (changed)
+                ScheduleSave();
+        }
+    }
+
     public void UpdateDevice(string deviceId, Action<DeviceConfig> mutate)
     {
         lock (_lock)
@@ -233,7 +378,18 @@ public sealed class ConfigStore : IDisposable
             {
                 var loaded = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(_configPath), JsonOpts);
                 if (loaded is not null)
+                {
+                    loaded.ActiveScheduleWindows = new Dictionary<string, ActiveScheduleWindow>(
+                        loaded.ActiveScheduleWindows ?? new(),
+                        StringComparer.OrdinalIgnoreCase);
+                    foreach (var win in loaded.ActiveScheduleWindows.Values)
+                    {
+                        win.SavedDevices = new Dictionary<string, DeviceSavedState>(
+                            win.SavedDevices ?? new(),
+                            StringComparer.OrdinalIgnoreCase);
+                    }
                     return loaded;
+                }
             }
         }
         catch

@@ -225,6 +225,13 @@ public sealed class WebUiServer : IDisposable
                     SendJson(stream, 404, new { error = "Schedule not found" });
                 return;
             }
+            if (rest.EndsWith("/restore", StringComparison.OrdinalIgnoreCase))
+            {
+                string schedId = Uri.UnescapeDataString(rest[..^"/restore".Length]);
+                bool restored = _manager.RestoreScheduleWindow(schedId);
+                SendJson(stream, 200, new { ok = true, restored });
+                return;
+            }
         }
 
         if (method == "POST" && path.StartsWith("/api/devices/", StringComparison.OrdinalIgnoreCase))

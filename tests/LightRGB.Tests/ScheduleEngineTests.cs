@@ -231,6 +231,207 @@ public sealed class ScheduleEngineTests : IDisposable
         Assert.Equal(DeviceRunMode.Off, snapFx.Devices["MOBO:1"].Mode);
     }
 
+    [Fact]
+    public void EndTime_ValidatesAndMatchesSameDayOvernightAndWeekdayWindows()
+    {
+        Assert.False(ScheduleEngine.TryNormalizeRule(new ScheduleRule { Time = "23:00", EndTime = "23:00" }, out _, out _));
+        Assert.False(ScheduleEngine.TryNormalizeRule(new ScheduleRule { Time = "23:00", EndTime = "25:00" }, out _, out _));
+        Assert.True(ScheduleEngine.TryNormalizeRule(new ScheduleRule { Time = "23:00", EndTime = "" }, out var oneWay, out _));
+        Assert.Null(oneWay.EndTime);
+
+        Assert.True(ScheduleEngine.TryNormalizeRule(new ScheduleRule { Time = "23:00", EndTime = "8:05" }, out var night, out string err), err);
+        Assert.Equal("08:05", night.EndTime);
+
+        // Overnight every day: 23:00 -> 08:05
+        Assert.True(ScheduleEngine.TryGetActiveWindow(night, new DateTime(2026, 12, 22, 23, 0, 0), out var s1, out var e1));
+        Assert.Equal(new DateTime(2026, 12, 22, 23, 0, 0), s1);
+        Assert.Equal(new DateTime(2026, 12, 23, 8, 5, 0), e1);
+        Assert.True(ScheduleEngine.TryGetActiveWindow(night, new DateTime(2026, 12, 23, 2, 15, 0), out _, out _));
+        Assert.False(ScheduleEngine.TryGetActiveWindow(night, new DateTime(2026, 12, 23, 8, 5, 0), out _, out _));
+        Assert.False(ScheduleEngine.TryGetActiveWindow(night, new DateTime(2026, 12, 22, 14, 0, 0), out _, out _));
+
+        // Same-day window: 09:00 -> 17:00
+        var work = new ScheduleRule { Time = "09:00", EndTime = "17:00", Enabled = true };
+        Assert.True(ScheduleEngine.TryGetActiveWindow(work, new DateTime(2026, 12, 22, 12, 0, 0), out _, out _));
+        Assert.False(ScheduleEngine.TryGetActiveWindow(work, new DateTime(2026, 12, 22, 17, 0, 0), out _, out _));
+
+        // Weekday-only overnight: Friday 2026-12-25 23:00 ends Saturday 2026-12-26 08:00
+        var friNight = new ScheduleRule { Time = "23:00", EndTime = "08:00", Days = ["Fri"], Enabled = true };
+        Assert.True(ScheduleEngine.TryGetActiveWindow(friNight, new DateTime(2026, 12, 26, 3, 0, 0), out var fs, out var fe));
+        Assert.Equal(new DateTime(2026, 12, 25, 23, 0, 0), fs);
+        Assert.Equal(new DateTime(2026, 12, 26, 8, 0, 0), fe);
+        Assert.False(ScheduleEngine.TryGetActiveWindow(friNight, new DateTime(2026, 12, 27, 3, 0, 0), out _, out _));
+    }
+
+    [Fact]
+    public void WindowLifecycle_SavesRestoresSurvivesRebootAndRespectsManualOverrides()
+    {
+        Directory.CreateDirectory(_tempDir);
+        DateTime now = new(2026, 12, 22, 22, 55, 0);
+
+        using (var config = new ConfigStore(_tempDir))
+        {
+            config.UpdateDevice("MOBO:1", d => { d.Mode = DeviceRunMode.Static; d.StaticColor = "#00ffff"; d.Brightness = 15; d.SyncBrightness = false; });
+            config.UpdateDevice("GPU:1", d => { d.Mode = DeviceRunMode.Static; d.StaticColor = "#009bff"; d.Brightness = 100; d.SyncBrightness = false; });
+            config.UpdateDevice("RAM:1", d => { d.Mode = DeviceRunMode.Static; d.StaticColor = "#00beff"; d.Brightness = 100; d.SyncBrightness = false; });
+            config.UpdateDevice("KB:1", d => { d.Mode = DeviceRunMode.Static; d.StaticColor = "#0073ff"; d.Brightness = 100; d.SyncBrightness = false; });
+
+            var manager = new DeviceManager(_tempDir, config, new CanvasEngine(), new SystemInfoProvider(), new PluginIndexDocument(), clock: () => now);
+            manager.UpsertSchedule(new ScheduleRule
+            {
+                Id = "night",
+                Name = "Night Time",
+                Time = "23:00",
+                EndTime = "08:00",
+                AllDevices = false,
+                TargetDeviceIds = ["MOBO:1", "GPU:1", "RAM:1"],
+                Action = ScheduleActionType.TurnOff,
+                Enabled = true
+            });
+
+            manager.RunScheduleStartup();
+            Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["MOBO:1"].Mode);
+
+            // Cross 23:00 -> snapshot saved, targeted devices turn Off, keyboard stays on
+            now = new DateTime(2026, 12, 22, 23, 0, 5);
+            manager.RunScheduleTick();
+            var afterStart = config.GetSnapshot();
+            Assert.Equal(DeviceRunMode.Off, afterStart.Devices["MOBO:1"].Mode);
+            Assert.Equal(DeviceRunMode.Off, afterStart.Devices["GPU:1"].Mode);
+            Assert.Equal(DeviceRunMode.Off, afterStart.Devices["RAM:1"].Mode);
+            Assert.Equal(DeviceRunMode.Static, afterStart.Devices["KB:1"].Mode);
+            Assert.True(afterStart.ActiveScheduleWindows.ContainsKey("night"));
+            Assert.Equal(15, afterStart.ActiveScheduleWindows["night"].SavedDevices["MOBO:1"].Brightness);
+            config.Flush();
+            manager.Dispose();
+        }
+
+        // Reboot inside window at 01:30 -> must preserve original pre-window snapshot
+        now = new DateTime(2026, 12, 23, 1, 30, 0);
+        using (var config = new ConfigStore(_tempDir))
+        {
+            using var manager = new DeviceManager(_tempDir, config, new CanvasEngine(), new SystemInfoProvider(), new PluginIndexDocument(), clock: () => now);
+            manager.RunScheduleStartup();
+            var mid = config.GetSnapshot();
+            Assert.Equal(DeviceRunMode.Off, mid.Devices["MOBO:1"].Mode);
+            Assert.Equal(15, mid.ActiveScheduleWindows["night"].SavedDevices["MOBO:1"].Brightness);
+            Assert.Equal("#009bff", mid.ActiveScheduleWindows["night"].SavedDevices["GPU:1"].StaticColor);
+            config.Flush();
+        }
+
+        // Reboot at 09:00 (after 08:00) -> restores exact per-device settings and clears active window
+        now = new DateTime(2026, 12, 23, 9, 0, 0);
+        using (var config = new ConfigStore(_tempDir))
+        {
+            using var manager = new DeviceManager(_tempDir, config, new CanvasEngine(), new SystemInfoProvider(), new PluginIndexDocument(), clock: () => now);
+            manager.RunScheduleStartup();
+            var morning = config.GetSnapshot();
+            Assert.Empty(morning.ActiveScheduleWindows);
+            Assert.Equal(DeviceRunMode.Static, morning.Devices["MOBO:1"].Mode);
+            Assert.Equal("#00ffff", morning.Devices["MOBO:1"].StaticColor);
+            Assert.Equal(15, morning.Devices["MOBO:1"].Brightness);
+            Assert.Equal(DeviceRunMode.Static, morning.Devices["GPU:1"].Mode);
+            Assert.Equal("#009bff", morning.Devices["GPU:1"].StaticColor);
+            Assert.Equal(DeviceRunMode.Static, morning.Devices["RAM:1"].Mode);
+            Assert.Equal("#00beff", morning.Devices["RAM:1"].StaticColor);
+            config.Flush();
+        }
+
+        // Reboot at 10:00 with no active window -> does NOT re-apply last night's 23:00 rule
+        now = new DateTime(2026, 12, 23, 10, 0, 0);
+        using (var config = new ConfigStore(_tempDir))
+        {
+            using var manager = new DeviceManager(_tempDir, config, new CanvasEngine(), new SystemInfoProvider(), new PluginIndexDocument(), clock: () => now);
+            manager.RunScheduleStartup();
+            Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["MOBO:1"].Mode);
+            Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["GPU:1"].Mode);
+
+            // Next night at 23:00 triggers again; manual GPU edit at 23:30 skips GPU restore at 08:00
+            now = new DateTime(2026, 12, 23, 23, 0, 2);
+            manager.RunScheduleTick();
+            Assert.Equal(DeviceRunMode.Off, config.GetSnapshot().Devices["GPU:1"].Mode);
+
+            now = new DateTime(2026, 12, 23, 23, 30, 0);
+            manager.UpdateDevice("GPU:1", mode: DeviceRunMode.Static, staticColor: "#FF0000");
+
+            now = new DateTime(2026, 12, 24, 8, 0, 1);
+            manager.RunScheduleTick();
+            var afterOverride = config.GetSnapshot();
+            Assert.Equal(DeviceRunMode.Static, afterOverride.Devices["MOBO:1"].Mode);
+            Assert.Equal("#00ffff", afterOverride.Devices["MOBO:1"].StaticColor);
+            Assert.Equal(DeviceRunMode.Static, afterOverride.Devices["RAM:1"].Mode);
+            Assert.Equal("#FF0000", afterOverride.Devices["GPU:1"].StaticColor); // manual edit preserved
+            Assert.Empty(afterOverride.ActiveScheduleWindows);
+
+            // Early Restore inside active window stays restored for remainder of window
+            now = new DateTime(2026, 12, 24, 23, 0, 2);
+            manager.RunScheduleTick();
+            Assert.Equal(DeviceRunMode.Off, config.GetSnapshot().Devices["MOBO:1"].Mode);
+            Assert.True(manager.RestoreScheduleWindow("night"));
+            Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["MOBO:1"].Mode);
+
+            now = new DateTime(2026, 12, 24, 23, 5, 0);
+            manager.RunScheduleTick();
+            Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["MOBO:1"].Mode);
+        }
+    }
+
+    [Fact]
+    public void WindowLifecycle_DisableDeleteAndSetEffectRestoreOriginalState()
+    {
+        Directory.CreateDirectory(_tempDir);
+        DateTime now = new(2026, 12, 22, 10, 0, 0);
+
+        using var config = new ConfigStore(_tempDir);
+        config.UpdateEffect(new EffectSettings { EffectName = "Solid Color", Brightness = 60, PrimaryColor = "#112233", SecondaryColor = "#445566" });
+        config.UpdateDevice("KB:1", d => { d.Mode = DeviceRunMode.Static; d.StaticColor = "#0073ff"; d.Brightness = 85; d.SyncBrightness = false; });
+
+        using var manager = new DeviceManager(_tempDir, config, new CanvasEngine(), new SystemInfoProvider(), new PluginIndexDocument(), clock: () => now);
+        var rule = manager.UpsertSchedule(new ScheduleRule
+        {
+            Id = "fx",
+            Name = "Demo FX",
+            Time = "09:00",
+            EndTime = "17:00",
+            AllDevices = false,
+            TargetDeviceIds = ["KB:1"],
+            Action = ScheduleActionType.SetEffect,
+            EffectName = "Neon Shift",
+            PrimaryColor = "#AA00FF",
+            SecondaryColor = "#00FFAA",
+            Brightness = 40
+        });
+
+        Assert.True(manager.RunScheduleNow(rule.Id));
+        Assert.Equal("Neon Shift", manager.Canvas.GetSettingsSnapshot().EffectName);
+        Assert.Equal(DeviceRunMode.Animated, config.GetSnapshot().Devices["KB:1"].Mode);
+
+        // Disabling rule restores global effect + KB
+        rule.Enabled = false;
+        manager.UpsertSchedule(rule);
+        Assert.Equal("Solid Color", manager.Canvas.GetSettingsSnapshot().EffectName);
+        Assert.Equal("#112233", manager.Canvas.GetSettingsSnapshot().PrimaryColor);
+        Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["KB:1"].Mode);
+        Assert.Equal("#0073ff", config.GetSnapshot().Devices["KB:1"].StaticColor);
+        Assert.Equal(85, config.GetSnapshot().Devices["KB:1"].Brightness);
+
+        // Re-enable, run, then disable SchedulesEnabled globally -> restores
+        rule.Enabled = true;
+        manager.UpsertSchedule(rule);
+        manager.RunScheduleNow(rule.Id);
+        Assert.Equal(DeviceRunMode.Animated, config.GetSnapshot().Devices["KB:1"].Mode);
+        manager.UpdateGlobalSettings(schedulesEnabled: false);
+        Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["KB:1"].Mode);
+
+        // Re-enable, run, then delete rule -> restores
+        manager.UpdateGlobalSettings(schedulesEnabled: true);
+        manager.RunScheduleNow(rule.Id);
+        Assert.Equal(DeviceRunMode.Animated, config.GetSnapshot().Devices["KB:1"].Mode);
+        Assert.True(manager.DeleteSchedule(rule.Id));
+        Assert.Equal(DeviceRunMode.Static, config.GetSnapshot().Devices["KB:1"].Mode);
+        Assert.Empty(config.GetSnapshot().ActiveScheduleWindows);
+    }
+
     public void Dispose()
     {
         try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, recursive: true); } catch { }

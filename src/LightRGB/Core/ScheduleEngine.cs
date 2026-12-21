@@ -17,6 +17,7 @@ public sealed class ScheduleRule
     public string Name { get; set; } = "";
     public bool Enabled { get; set; } = true;
     public string Time { get; set; } = "22:00";
+    public string? EndTime { get; set; }
     public List<string> Days { get; set; } = [];
     public ScheduleActionType Action { get; set; } = ScheduleActionType.TurnOff;
     public bool AllDevices { get; set; } = true;
@@ -27,9 +28,39 @@ public sealed class ScheduleRule
     public int? Brightness { get; set; }
 }
 
+public sealed class DeviceSavedState
+{
+    public DeviceRunMode Mode { get; set; } = DeviceRunMode.Animated;
+    public string StaticColor { get; set; } = "#009BDE";
+    public int Brightness { get; set; } = 100;
+    public bool SyncBrightness { get; set; } = true;
+}
+
+public sealed class ActiveScheduleWindow
+{
+    public string RuleId { get; set; } = "";
+    public DateTime ActivatedAt { get; set; }
+    public DateTime? ScheduledEndAt { get; set; }
+    public bool SaveEffect { get; set; }
+    public EffectSettings? SavedEffect { get; set; }
+    public Dictionary<string, DeviceSavedState> SavedDevices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed record ScheduleActivation(ScheduleRule Rule, DateTime? ScheduledEndAt);
+
+public sealed record ScheduleEvaluation(
+    IReadOnlyList<ScheduleActivation> ToActivate,
+    IReadOnlyList<string> ToRestoreRuleIds,
+    IReadOnlyList<(string RuleId, DateTime ScheduledEndAt)> EndTimeUpdates);
+
 public sealed record ScheduleNextTrigger(string RuleId, string Name, string Time, string DayLabel, int InMinutes, DateTime FireAt);
 
-public sealed record ScheduleStatusSnapshot(string? LastTriggeredRuleId, string? LastTriggeredRuleName, string? LastTriggeredAt, ScheduleNextTrigger? NextTrigger);
+public sealed record ScheduleStatusSnapshot(
+    string? LastTriggeredRuleId,
+    string? LastTriggeredRuleName,
+    string? LastTriggeredAt,
+    ScheduleNextTrigger? NextTrigger,
+    IReadOnlyList<string> ActiveRuleIds);
 
 public sealed class ScheduleEngine
 {
@@ -96,6 +127,22 @@ public sealed class ScheduleEngine
             return false;
         }
 
+        string? endTime = null;
+        if (!string.IsNullOrWhiteSpace(input.EndTime))
+        {
+            if (!TryParseTime(input.EndTime, out var endTod))
+            {
+                error = "End time must be in 24-hour HH:mm format (00:00–23:59).";
+                return false;
+            }
+            if (endTod == tod)
+            {
+                error = "End time must be different from start time.";
+                return false;
+            }
+            endTime = $"{endTod.Hours:D2}:{endTod.Minutes:D2}";
+        }
+
         string id = string.IsNullOrWhiteSpace(input.Id)
             ? Guid.NewGuid().ToString("N")[..8]
             : input.Id.Trim();
@@ -143,6 +190,7 @@ public sealed class ScheduleEngine
             Name = name,
             Enabled = input.Enabled,
             Time = $"{tod.Hours:D2}:{tod.Minutes:D2}",
+            EndTime = endTime,
             Days = days,
             Action = input.Action,
             AllDevices = input.AllDevices,
@@ -176,6 +224,38 @@ public sealed class ScheduleEngine
             ScheduleActionType.SetEffect => rule.EffectName,
             _ => "Schedule"
         };
+    }
+
+    public static bool HasWindow(ScheduleRule rule) => !string.IsNullOrWhiteSpace(rule.EndTime);
+
+    public static bool TryGetActiveWindow(ScheduleRule rule, DateTime now, out DateTime windowStart, out DateTime windowEnd)
+    {
+        windowStart = default;
+        windowEnd = default;
+
+        if (!rule.Enabled || !HasWindow(rule) || !TryParseTime(rule.Time, out var startTod) || !TryParseTime(rule.EndTime, out var endTod))
+            return false;
+
+        if (endTod == startTod)
+            return false;
+
+        bool overnight = endTod < startTod;
+        for (int d = 0; d <= 1; d++)
+        {
+            DateTime startDate = now.Date.AddDays(-d);
+            if (!MatchesDay(rule, startDate.DayOfWeek))
+                continue;
+
+            DateTime start = startDate + startTod;
+            DateTime end = (overnight ? startDate.AddDays(1) : startDate) + endTod;
+            if (now >= start && now < end)
+            {
+                windowStart = start;
+                windowEnd = end;
+                return true;
+            }
+        }
+        return false;
     }
 
     public static DateTime? GetMostRecentOccurrence(ScheduleRule rule, DateTime now)
@@ -252,23 +332,39 @@ public sealed class ScheduleEngine
     public static ScheduleNextTrigger? ComputeNextTrigger(
         IReadOnlyList<ScheduleRule> rules,
         bool schedulesEnabled,
-        DateTime now)
+        DateTime now,
+        IReadOnlyDictionary<string, ActiveScheduleWindow>? activeWindows = null)
     {
         if (!schedulesEnabled || rules.Count == 0)
             return null;
 
         ScheduleRule? bestRule = null;
         DateTime bestFireAt = default;
+        string bestName = "";
+        string bestTime = "";
 
         foreach (var r in rules)
         {
             var next = GetNextOccurrence(r, now);
-            if (!next.HasValue) continue;
-
-            if (bestRule is null || next.Value < bestFireAt)
+            if (next.HasValue && (bestRule is null || next.Value < bestFireAt))
             {
                 bestRule = r;
                 bestFireAt = next.Value;
+                bestName = GetDisplayLabel(r);
+                bestTime = r.Time;
+            }
+
+            if (activeWindows is not null &&
+                TryFindActiveWindow(activeWindows, r.Id, out var activeWin) &&
+                activeWin.ScheduledEndAt.HasValue &&
+                activeWin.ScheduledEndAt.Value > now &&
+                HasWindow(r) &&
+                (bestRule is null || activeWin.ScheduledEndAt.Value < bestFireAt))
+            {
+                bestRule = r;
+                bestFireAt = activeWin.ScheduledEndAt.Value;
+                bestName = $"Restore {GetDisplayLabel(r)}";
+                bestTime = r.EndTime!;
             }
         }
 
@@ -286,11 +382,32 @@ public sealed class ScheduleEngine
         int inMinutes = Math.Max(1, (int)Math.Ceiling((bestFireAt - now).TotalMinutes));
         return new ScheduleNextTrigger(
             bestRule.Id,
-            GetDisplayLabel(bestRule),
-            bestRule.Time,
+            bestName,
+            bestTime,
             dayLabel,
             inMinutes,
             bestFireAt);
+    }
+
+    private static bool TryFindActiveWindow(
+        IReadOnlyDictionary<string, ActiveScheduleWindow> activeWindows,
+        string ruleId,
+        out ActiveScheduleWindow window)
+    {
+        if (activeWindows.TryGetValue(ruleId, out window!))
+            return true;
+
+        foreach (var kv in activeWindows)
+        {
+            if (string.Equals(kv.Key, ruleId, StringComparison.OrdinalIgnoreCase))
+            {
+                window = kv.Value;
+                return true;
+            }
+        }
+
+        window = null!;
+        return false;
     }
 
     private static IReadOnlyList<ScheduleRule> OrderAndSliceFromLastAllDevices(
@@ -316,6 +433,130 @@ public sealed class ScheduleEngine
         }
 
         return occurrences.Skip(startIdx).Select(x => x.Rule).ToList();
+    }
+
+    public DateTime Now => _clock();
+
+    public ScheduleEvaluation EvaluateStartup(AppConfig cfg)
+    {
+        lock (_lock)
+        {
+            DateTime now = _clock();
+            _initialized = true;
+            _lastEvaluatedAt = now;
+
+            var toRestore = new List<string>();
+            var endUpdates = new List<(string RuleId, DateTime ScheduledEndAt)>();
+            var toActivate = new List<ScheduleActivation>();
+            var activatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var (ruleId, activeWin) in cfg.ActiveScheduleWindows)
+            {
+                var rule = cfg.Schedules.FirstOrDefault(r => string.Equals(r.Id, ruleId, StringComparison.OrdinalIgnoreCase));
+                if (!cfg.SchedulesEnabled || rule is null || !rule.Enabled || !HasWindow(rule))
+                {
+                    toRestore.Add(ruleId);
+                }
+                else if (TryGetActiveWindow(rule, now, out _, out var curEnd))
+                {
+                    endUpdates.Add((rule.Id, curEnd));
+                    toActivate.Add(new ScheduleActivation(rule, curEnd));
+                    activatedIds.Add(rule.Id);
+                }
+                else if (activeWin.ScheduledEndAt.HasValue && now >= activeWin.ScheduledEndAt.Value)
+                {
+                    toRestore.Add(ruleId);
+                }
+            }
+
+            if (cfg.SchedulesEnabled)
+            {
+                var oneWayRules = cfg.Schedules.Where(r => !HasWindow(r)).ToList();
+                foreach (var rule in ComputeStartupCatchUp(oneWayRules, true, now))
+                {
+                    toActivate.Add(new ScheduleActivation(rule, null));
+                }
+
+                foreach (var rule in cfg.Schedules)
+                {
+                    if (!rule.Enabled || !HasWindow(rule) || activatedIds.Contains(rule.Id))
+                        continue;
+
+                    if (TryGetActiveWindow(rule, now, out _, out var endAt))
+                    {
+                        toActivate.Add(new ScheduleActivation(rule, endAt));
+                        activatedIds.Add(rule.Id);
+                    }
+                }
+            }
+
+            return new ScheduleEvaluation(toActivate, toRestore, endUpdates);
+        }
+    }
+
+    public ScheduleEvaluation EvaluateTickActions(AppConfig cfg)
+    {
+        lock (_lock)
+        {
+            DateTime now = _clock();
+            if (!_initialized || now < _lastEvaluatedAt)
+            {
+                _initialized = true;
+                _lastEvaluatedAt = now;
+                return new ScheduleEvaluation([], [], []);
+            }
+
+            var toRestore = new List<string>();
+            var endUpdates = new List<(string RuleId, DateTime ScheduledEndAt)>();
+            var toActivate = new List<ScheduleActivation>();
+
+            foreach (var (ruleId, activeWin) in cfg.ActiveScheduleWindows)
+            {
+                var rule = cfg.Schedules.FirstOrDefault(r => string.Equals(r.Id, ruleId, StringComparison.OrdinalIgnoreCase));
+                if (!cfg.SchedulesEnabled || rule is null || !rule.Enabled || !HasWindow(rule))
+                {
+                    toRestore.Add(ruleId);
+                }
+                else if (activeWin.ScheduledEndAt.HasValue &&
+                         now >= activeWin.ScheduledEndAt.Value &&
+                         !TryGetActiveWindow(rule, now, out _, out _))
+                {
+                    toRestore.Add(ruleId);
+                }
+            }
+
+            if (cfg.SchedulesEnabled)
+            {
+                var oneWayRules = cfg.Schedules.Where(r => !HasWindow(r)).ToList();
+                foreach (var rule in ComputeDueSince(oneWayRules, true, _lastEvaluatedAt, now))
+                {
+                    toActivate.Add(new ScheduleActivation(rule, null));
+                }
+
+                foreach (var rule in cfg.Schedules)
+                {
+                    if (!rule.Enabled || !HasWindow(rule))
+                        continue;
+
+                    if (TryGetActiveWindow(rule, now, out var winStart, out var winEnd) &&
+                        winStart > _lastEvaluatedAt && winStart <= now)
+                    {
+                        if (TryFindActiveWindow(cfg.ActiveScheduleWindows, rule.Id, out var existingWin) &&
+                            !existingWin.ScheduledEndAt.HasValue)
+                        {
+                            endUpdates.Add((rule.Id, winEnd));
+                        }
+                        else
+                        {
+                            toActivate.Add(new ScheduleActivation(rule, winEnd));
+                        }
+                    }
+                }
+            }
+
+            _lastEvaluatedAt = now;
+            return new ScheduleEvaluation(toActivate, toRestore, endUpdates);
+        }
     }
 
     public IReadOnlyList<ScheduleRule> EvaluateStartupCatchUp(AppConfig cfg)
@@ -357,12 +598,27 @@ public sealed class ScheduleEngine
         }
     }
 
+    public void RecordRestored(ScheduleRule rule)
+    {
+        lock (_lock)
+        {
+            _lastTriggeredRuleId = rule.Id;
+            _lastTriggeredRuleName = $"Restored {GetDisplayLabel(rule)}";
+            _lastTriggeredAt = _clock().ToString("HH:mm");
+        }
+    }
+
     public ScheduleStatusSnapshot GetStatus(AppConfig cfg)
     {
         lock (_lock)
         {
-            var next = ComputeNextTrigger(cfg.Schedules, cfg.SchedulesEnabled, _clock());
-            return new ScheduleStatusSnapshot(_lastTriggeredRuleId, _lastTriggeredRuleName, _lastTriggeredAt, next);
+            var next = ComputeNextTrigger(cfg.Schedules, cfg.SchedulesEnabled, _clock(), cfg.ActiveScheduleWindows);
+            return new ScheduleStatusSnapshot(
+                _lastTriggeredRuleId,
+                _lastTriggeredRuleName,
+                _lastTriggeredAt,
+                next,
+                cfg.ActiveScheduleWindows.Keys.ToList());
         }
     }
 }

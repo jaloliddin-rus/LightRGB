@@ -43,6 +43,8 @@ public sealed class WebUiServerTests : IDisposable
         Assert.Contains("schedList", html);
         Assert.Contains("btnAddSched", html);
         Assert.Contains("schedApplyExitWarn", html);
+        Assert.Contains("schedEndTime", html);
+        Assert.Contains("btnClearEndTime", html);
 
         var statusJson = await http.GetStringAsync("/api/status");
         using (var doc = JsonDocument.Parse(statusJson))
@@ -174,6 +176,44 @@ public sealed class WebUiServerTests : IDisposable
         var httpDelResp = await http.DeleteAsync($"/api/schedules/{Uri.EscapeDataString(createdId2)}");
         Assert.Equal(HttpStatusCode.OK, httpDelResp.StatusCode);
         Assert.Empty(config.GetSnapshot().Schedules);
+
+        // Window schedule (EndTime): reject same start/end, create, run, verify activeRuleIds, and restore
+        var sameTimeResp = await http.PostAsync("/api/schedules", new StringContent("{\"time\":\"23:00\",\"endTime\":\"23:00\",\"action\":\"TurnOff\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, sameTimeResp.StatusCode);
+
+        config.UpdateDevice("TEST:0001", d => { d.Mode = DeviceRunMode.Static; d.StaticColor = "#123456"; d.Brightness = 55; d.SyncBrightness = false; });
+        var winPayload = new ScheduleRule
+        {
+            Name = "Night Off",
+            Time = "23:00",
+            EndTime = "08:00",
+            Action = ScheduleActionType.TurnOff,
+            AllDevices = false,
+            TargetDeviceIds = ["TEST:0001"]
+        };
+        var winResp = await http.PostAsync("/api/schedules", new StringContent(JsonSerializer.Serialize(winPayload), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, winResp.StatusCode);
+        string winId;
+        using (var wdoc = JsonDocument.Parse(await winResp.Content.ReadAsStringAsync()))
+            winId = wdoc.RootElement.GetProperty("schedule").GetProperty("id").GetString()!;
+
+        var winRunResp = await http.PostAsync($"/api/schedules/{Uri.EscapeDataString(winId)}/run", new StringContent("{}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, winRunResp.StatusCode);
+        Assert.Equal(DeviceRunMode.Off, config.GetSnapshot().Devices["TEST:0001"].Mode);
+
+        using (var stDoc = JsonDocument.Parse(await http.GetStringAsync("/api/status")))
+        {
+            var activeIds = stDoc.RootElement.GetProperty("scheduleStatus").GetProperty("activeRuleIds")
+                .EnumerateArray().Select(e => e.GetString()).ToList();
+            Assert.Contains(winId, activeIds);
+        }
+
+        var restoreResp = await http.PostAsync($"/api/schedules/{Uri.EscapeDataString(winId)}/restore", new StringContent("{}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, restoreResp.StatusCode);
+        var restoredDev = config.GetSnapshot().Devices["TEST:0001"];
+        Assert.Equal(DeviceRunMode.Static, restoredDev.Mode);
+        Assert.Equal("#123456", restoredDev.StaticColor);
+        Assert.Equal(55, restoredDev.Brightness);
     }
 
     [Fact]

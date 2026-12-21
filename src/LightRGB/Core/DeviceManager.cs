@@ -101,8 +101,7 @@ public sealed class DeviceManager : IDisposable
 
     public void Start(bool asyncInitialScan = false)
     {
-        foreach (var rule in _scheduleEngine.EvaluateStartupCatchUp(_configStore.GetSnapshot()))
-            ApplyScheduleRule(rule);
+        RunScheduleStartup();
 
         if (asyncInitialScan)
             RescanDevicesAsync(includeSmbus: true);
@@ -441,6 +440,7 @@ public sealed class DeviceManager : IDisposable
 
     public void UpdateEffect(EffectSettings settings)
     {
+        _configStore.ClearEffectFromActiveWindows();
         _canvas.UpdateSettings(settings);
         _canvas.Tick(_canvasClock.Elapsed.TotalSeconds);
         _configStore.UpdateEffect(_canvas.GetSettingsSnapshot());
@@ -450,20 +450,91 @@ public sealed class DeviceManager : IDisposable
     public void UpdateGlobalSettings(int? targetFps = null, bool? skipShutdownBlackout = null, bool? paused = null, bool? startupApplyAndExit = null, bool? schedulesEnabled = null)
     {
         _configStore.UpdateGlobalSettings(targetFps, skipShutdownBlackout, paused, startupApplyAndExit: startupApplyAndExit, schedulesEnabled: schedulesEnabled);
+        if (schedulesEnabled == false)
+        {
+            foreach (var ruleId in _configStore.GetSnapshot().ActiveScheduleWindows.Keys.ToList())
+                RestoreScheduleWindow(ruleId);
+        }
         if (startupApplyAndExit.HasValue && StartupManager.IsEnabled())
             StartupManager.SetEnabled(true, _dataDir, startupApplyAndExit.Value);
         PushConfigToWorkers();
         _scheduleWake.Set();
     }
 
+    public void RunScheduleStartup()
+    {
+        ProcessScheduleEvaluation(_scheduleEngine.EvaluateStartup(_configStore.GetSnapshot()));
+    }
+
+    public void RunScheduleTick()
+    {
+        ProcessScheduleEvaluation(_scheduleEngine.EvaluateTickActions(_configStore.GetSnapshot()));
+    }
+
+    private void ProcessScheduleEvaluation(ScheduleEvaluation eval)
+    {
+        foreach (var ruleId in eval.ToRestoreRuleIds)
+            RestoreScheduleWindow(ruleId);
+
+        foreach (var (ruleId, endAt) in eval.EndTimeUpdates)
+            _configStore.UpdateActiveScheduleWindowEnd(ruleId, endAt);
+
+        foreach (var act in eval.ToActivate)
+            ApplyScheduleRule(act.Rule, act.ScheduledEndAt);
+    }
+
     public ScheduleRule UpsertSchedule(ScheduleRule rule)
     {
         var saved = _configStore.UpsertSchedule(rule);
+        var existing = _configStore.GetActiveScheduleWindow(saved.Id);
+        if (existing is not null)
+        {
+            if (!saved.Enabled || !ScheduleEngine.HasWindow(saved))
+            {
+                RestoreScheduleWindow(saved.Id);
+            }
+            else if (ScheduleEngine.TryGetActiveWindow(saved, _scheduleEngine.Now, out _, out var newEnd))
+            {
+                existing.ScheduledEndAt = newEnd;
+                if (!saved.AllDevices)
+                {
+                    var keep = new HashSet<string>(saved.TargetDeviceIds, StringComparer.OrdinalIgnoreCase);
+                    var dropped = existing.SavedDevices.Keys.Where(id => !keep.Contains(id)).ToList();
+                    foreach (var devId in dropped)
+                    {
+                        var st = existing.SavedDevices[devId];
+                        _configStore.UpdateDevice(devId, d =>
+                        {
+                            d.Mode = st.Mode;
+                            d.StaticColor = st.StaticColor;
+                            d.Brightness = st.Brightness;
+                            d.SyncBrightness = st.SyncBrightness;
+                        });
+                        existing.SavedDevices.Remove(devId);
+                    }
+                    if (dropped.Count > 0)
+                        PushConfigToWorkers();
+                }
+
+                if (existing.SavedDevices.Count == 0 && !existing.SaveEffect)
+                    _configStore.TryTakeActiveScheduleWindow(saved.Id, out _);
+                else
+                    _configStore.SaveActiveScheduleWindow(existing);
+            }
+            else if (existing.ScheduledEndAt.HasValue)
+            {
+                RestoreScheduleWindow(saved.Id);
+            }
+        }
         _scheduleWake.Set();
         return saved;
     }
 
-    public bool DeleteSchedule(string id) => _configStore.DeleteSchedule(id);
+    public bool DeleteSchedule(string id)
+    {
+        RestoreScheduleWindow(id);
+        return _configStore.DeleteSchedule(id);
+    }
 
     public bool RunScheduleNow(string id)
     {
@@ -471,28 +542,68 @@ public sealed class DeviceManager : IDisposable
         if (rule is null)
             return false;
 
-        ApplyScheduleRule(rule);
+        DateTime? endAt = null;
+        if (ScheduleEngine.HasWindow(rule) &&
+            ScheduleEngine.TryGetActiveWindow(rule, _scheduleEngine.Now, out _, out var computedEnd))
+        {
+            endAt = computedEnd;
+        }
+
+        ApplyScheduleRule(rule, endAt);
         return true;
     }
 
-    public void ApplyScheduleRule(ScheduleRule rule)
+    public bool RestoreScheduleWindow(string ruleId)
+    {
+        if (!_configStore.TryTakeActiveScheduleWindow(ruleId, out var win) || win is null)
+            return false;
+
+        if (win.SaveEffect && win.SavedEffect is not null)
+        {
+            _canvas.UpdateSettings(win.SavedEffect);
+            _canvas.Tick(_canvasClock.Elapsed.TotalSeconds);
+            _configStore.UpdateEffect(_canvas.GetSettingsSnapshot());
+        }
+
+        foreach (var (devId, saved) in win.SavedDevices)
+        {
+            _configStore.UpdateDevice(devId, d =>
+            {
+                d.Mode = saved.Mode;
+                d.StaticColor = saved.StaticColor;
+                d.Brightness = saved.Brightness;
+                d.SyncBrightness = saved.SyncBrightness;
+            });
+        }
+
+        PushConfigToWorkers();
+        var rule = _configStore.GetSchedule(ruleId);
+        if (rule is not null)
+            _scheduleEngine.RecordRestored(rule);
+        return true;
+    }
+
+    public void ApplyScheduleRule(ScheduleRule rule, DateTime? scheduledEndAt = null)
     {
         if (!ScheduleEngine.TryNormalizeRule(rule, out var normalized, out _))
             return;
 
         var cfg = _configStore.GetSnapshot();
         var targetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var activeWorkerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        lock (_workersLock)
+        {
+            foreach (var id in _workers.Keys)
+                activeWorkerIds.Add(id);
+        }
 
         if (normalized.AllDevices)
         {
             foreach (var id in cfg.Devices.Keys)
                 targetIds.Add(id);
-
-            lock (_workersLock)
-            {
-                foreach (var id in _workers.Keys)
-                    targetIds.Add(id);
-            }
+            foreach (var id in activeWorkerIds)
+                targetIds.Add(id);
         }
         else
         {
@@ -500,6 +611,50 @@ public sealed class DeviceManager : IDisposable
             {
                 if (!string.IsNullOrWhiteSpace(id))
                     targetIds.Add(id);
+            }
+        }
+
+        if (ScheduleEngine.HasWindow(normalized))
+        {
+            var existingWin = _configStore.GetActiveScheduleWindow(normalized.Id);
+            if (existingWin is null)
+            {
+                bool saveEffect =
+                    normalized.Action == ScheduleActionType.SetEffect ||
+                    (normalized.Action == ScheduleActionType.SetColor && normalized.AllDevices && normalized.Brightness.HasValue);
+
+                var newWin = new ActiveScheduleWindow
+                {
+                    RuleId = normalized.Id,
+                    ActivatedAt = _scheduleEngine.Now,
+                    ScheduledEndAt = scheduledEndAt,
+                    SaveEffect = saveEffect,
+                    SavedEffect = saveEffect ? CloneEffect(cfg.Effect) : null
+                };
+
+                foreach (var id in targetIds)
+                {
+                    if (cfg.Devices.TryGetValue(id, out var existingDev))
+                    {
+                        newWin.SavedDevices[id] = new DeviceSavedState
+                        {
+                            Mode = existingDev.Mode,
+                            StaticColor = existingDev.StaticColor,
+                            Brightness = existingDev.Brightness,
+                            SyncBrightness = existingDev.SyncBrightness
+                        };
+                    }
+                    else if (activeWorkerIds.Contains(id))
+                    {
+                        newWin.SavedDevices[id] = new DeviceSavedState();
+                    }
+                }
+
+                _configStore.SaveActiveScheduleWindow(newWin);
+            }
+            else if (scheduledEndAt.HasValue)
+            {
+                _configStore.UpdateActiveScheduleWindowEnd(normalized.Id, scheduledEndAt);
             }
         }
 
@@ -597,14 +752,13 @@ public sealed class DeviceManager : IDisposable
                 break;
 
             _scheduleWake.Reset();
-            var due = _scheduleEngine.EvaluateTick(_configStore.GetSnapshot());
-            foreach (var rule in due)
-                ApplyScheduleRule(rule);
+            RunScheduleTick();
         }
     }
 
     public void SetAllDevicesSyncBrightness(bool sync)
     {
+        _configStore.ClearAllDevicesFromActiveWindows();
         int globalBright = _configStore.GetSnapshot().Effect.Brightness;
         _configStore.SetAllDevicesSyncBrightness(sync, sync ? null : globalBright);
         PushConfigToWorkers();
@@ -621,6 +775,9 @@ public sealed class DeviceManager : IDisposable
         int? brightness = null,
         bool? syncBrightness = null)
     {
+        if (mode.HasValue || !string.IsNullOrWhiteSpace(staticColor) || brightness.HasValue || syncBrightness.HasValue)
+            _configStore.ClearDeviceFromActiveWindows(deviceId);
+
         _configStore.UpdateDevice(deviceId, d =>
         {
             if (mode.HasValue) d.Mode = mode.Value;

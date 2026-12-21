@@ -445,15 +445,23 @@
         <div id="schedForm" class="sched-form">
           <input id="schedId" type="hidden" />
           <div class="row" style="flex-wrap:wrap; margin-bottom:10px;">
-            <div class="field" style="flex:2; min-width:160px; margin-bottom:0;">
+            <div class="field" style="flex:2; min-width:150px; margin-bottom:0;">
               <label><span>Name</span></label>
               <input id="schedName" type="text" maxlength="80" placeholder="e.g. Night off" />
             </div>
             <div class="field" style="flex:1; min-width:110px; margin-bottom:0;">
-              <label><span>Time</span></label>
+              <label><span>Start Time</span></label>
               <input id="schedTime" type="time" value="22:00" />
             </div>
+            <div class="field" style="flex:1.25; min-width:155px; margin-bottom:0;">
+              <label>
+                <span>End Time (auto-restore)</span>
+                <button id="btnClearEndTime" type="button" style="padding:0 6px; font-size:10px; border-radius:4px;">Clear</button>
+              </label>
+              <input id="schedEndTime" type="time" value="" />
+            </div>
           </div>
+          <div class="muted" style="margin:-4px 0 10px;">Optional: set an end time to restore each device&rsquo;s previous settings automatically.</div>
 
           <div class="field">
             <label><span>Repeat Days</span><span id="lblSchedDays" class="muted">Every day</span></label>
@@ -570,6 +578,8 @@
       schedId: document.getElementById("schedId"),
       schedName: document.getElementById("schedName"),
       schedTime: document.getElementById("schedTime"),
+      schedEndTime: document.getElementById("schedEndTime"),
+      btnClearEndTime: document.getElementById("btnClearEndTime"),
       schedDays: document.getElementById("schedDays"),
       lblSchedDays: document.getElementById("lblSchedDays"),
       schedAction: document.getElementById("schedAction"),
@@ -758,6 +768,7 @@
         els.schedId.value = rule.id || "";
         els.schedName.value = rule.name || "";
         els.schedTime.value = rule.time || "22:00";
+        els.schedEndTime.value = rule.endTime || "";
         setSelectedDays(rule.days || []);
         els.schedAction.value = rule.action || "TurnOff";
         if (els.schedEffectName.options.length > 0) {
@@ -775,6 +786,7 @@
         els.schedId.value = "";
         els.schedName.value = "";
         els.schedTime.value = "22:00";
+        els.schedEndTime.value = "";
         setSelectedDays([]);
         els.schedAction.value = "TurnOff";
         if (els.schedEffectName.options.length > 0) {
@@ -803,6 +815,7 @@
       api("/api/settings", "POST", { schedulesEnabled: els.schedMasterEnabled.checked }).then(refreshStatus).catch(() => {});
     };
     els.btnAddSched.onclick = () => openSchedForm(null);
+    els.btnClearEndTime.onclick = () => { els.schedEndTime.value = ""; };
     els.btnCancelSched.onclick = closeSchedForm;
     els.schedAction.onchange = updateSchedActionFields;
     els.schedUseBright.onchange = () => { els.schedBright.disabled = !els.schedUseBright.checked; };
@@ -838,6 +851,7 @@
         name: els.schedName.value.trim(),
         enabled: true,
         time: els.schedTime.value,
+        endTime: els.schedEndTime.value || null,
         days: getSelectedDays(),
         action: els.schedAction.value,
         allDevices: allDev,
@@ -871,12 +885,15 @@
       }
     };
 
-    function computeScheduleSig(schedules, knownDevices) {
-      return JSON.stringify(schedules || []) + "||" + (knownDevices || []).map(d => `${d.deviceId}:${d.name}`).join(",");
+    function computeScheduleSig(schedules, knownDevices, activeRuleIds) {
+      return JSON.stringify(schedules || []) + "||" +
+        (knownDevices || []).map(d => `${d.deviceId}:${d.name}`).join(",") + "||" +
+        (activeRuleIds || []).slice().sort().join(",");
     }
 
-    function renderSchedules(schedules, knownDevices) {
-      const sig = computeScheduleSig(schedules, knownDevices);
+    function renderSchedules(schedules, knownDevices, activeRuleIds) {
+      const activeList = activeRuleIds || [];
+      const sig = computeScheduleSig(schedules, knownDevices, activeList);
       if (sig === lastScheduleSig) return;
       lastScheduleSig = sig;
 
@@ -886,12 +903,15 @@
         return;
       }
 
+      const activeSet = new Set(activeList.map(id => id.toLowerCase()));
       const nameMap = new Map();
       for (const d of (knownDevices || [])) {
         nameMap.set(d.deviceId.toLowerCase(), d.name || d.deviceId);
       }
 
       els.schedList.innerHTML = list.map(r => {
+        const isActive = activeSet.has((r.id || "").toLowerCase());
+        const timeLabel = r.endTime ? `${r.time} → ${r.endTime}` : r.time;
         const actLabel = r.action === "TurnOff"
           ? "Turn Off"
           : r.action === "SetColor"
@@ -902,6 +922,7 @@
         const swatch = r.action === "TurnOff"
           ? ""
           : `<span class="swatch-dot" style="background:${escapeHtml(r.primaryColor)};"></span>`;
+        const activeBadge = isActive ? `<span class="badge idle">Active</span>` : "";
         const brightBadge = (r.action !== "TurnOff" && r.brightness !== null && r.brightness !== undefined)
           ? `<span class="badge">${escapeHtml(r.brightness)}%</span>`
           : "";
@@ -910,19 +931,22 @@
           ? "All devices"
           : (r.targetDeviceIds || []).map(id => nameMap.get(id.toLowerCase()) || id).join(", ") || "No devices";
         const targetBadge = `<span class="badge">${escapeHtml(targetLabel)}</span>`;
+        const actionBtn = isActive
+          ? `<button type="button" class="sched-restore active" data-id="${escapeHtml(r.id)}">Restore</button>`
+          : `<button type="button" class="sched-run" data-id="${escapeHtml(r.id)}">Run</button>`;
 
         return `
           <div class="sched-row ${r.enabled ? "" : "disabled"}" data-sched-id="${escapeHtml(r.id)}">
             <div class="sched-main">
               <input type="checkbox" class="sched-toggle" data-id="${escapeHtml(r.id)}" ${r.enabled ? "checked" : ""} style="width:auto;" />
-              <span class="sched-time">${escapeHtml(r.time)}</span>
+              <span class="sched-time">${escapeHtml(timeLabel)}</span>
               <div class="sched-info">
                 <div class="sched-title">${swatch}<span>${escapeHtml(displayName)}${showSub ? `<span class="muted" style="font-weight:400;">${showSub}</span>` : ""}</span></div>
-                <div class="sched-badges">${brightBadge}${daysBadge}${targetBadge}</div>
+                <div class="sched-badges">${activeBadge}${brightBadge}${daysBadge}${targetBadge}</div>
               </div>
             </div>
             <div class="sched-actions">
-              <button type="button" class="sched-run" data-id="${escapeHtml(r.id)}">Run</button>
+              ${actionBtn}
               <button type="button" class="sched-edit" data-id="${escapeHtml(r.id)}">Edit</button>
               <button type="button" class="sched-del" data-id="${escapeHtml(r.id)}">Delete</button>
             </div>
@@ -939,6 +963,9 @@
       });
       els.schedList.querySelectorAll(".sched-run").forEach(btn => {
         btn.onclick = () => api(`/api/schedules/${encodeURIComponent(btn.dataset.id)}/run`, "POST", {}).then(refreshStatus).catch(() => {});
+      });
+      els.schedList.querySelectorAll(".sched-restore").forEach(btn => {
+        btn.onclick = () => api(`/api/schedules/${encodeURIComponent(btn.dataset.id)}/restore`, "POST", {}).then(refreshStatus).catch(() => {});
       });
       els.schedList.querySelectorAll(".sched-edit").forEach(btn => {
         btn.onclick = () => {
@@ -1327,7 +1354,7 @@
         } else {
           els.schedNext.textContent = s.schedulesEnabled === false ? "Paused" : "";
         }
-        renderSchedules(scheds, s.knownDevices || []);
+        renderSchedules(scheds, s.knownDevices || [], (st && st.activeRuleIds) || []);
 
         const um = s.unmatchedHid || [];
         els.unmatched.innerHTML = um.length === 0
